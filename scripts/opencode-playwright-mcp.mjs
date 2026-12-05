@@ -66,7 +66,7 @@ const TOOLS = [
   toolDef("browser_click", "Click once, optionally observing a fresh expected outcome.", { ref: { type: "string" }, selector: { type: "string" }, frame: { type: "string" }, humanize: { type: "boolean" }, expect: { type: "object" }, timeout: { type: "number" } }),
   toolDef("browser_fill", "Set the value of an input by ref or selector.", { ref: { type: "string" }, selector: { type: "string" }, value: { type: "string" } }, ["value"]),
   toolDef("browser_type", "Type text into an input (appends). Optional fixed delay_ms supports interfaces that need spaced keyboard events; default 0.", { ref: { type: "string" }, selector: { type: "string" }, text: { type: "string" }, delay_ms: { type: "number", minimum: 0, maximum: 1000 }, humanize: { type: "boolean", description: "Simulate human typing jitter (50-150ms per character)." } }, ["text"]),
-  toolDef("browser_fill_form", "Fill multiple fields, optionally submit.", { fields: { type: "array" }, submit_ref: { type: "string" }, submit_selector: { type: "string" } }, ["fields"]),
+  toolDef("browser_fill_form", "Fill multiple fields, optionally submit.", { fields: { type: "array", items: {} }, submit_ref: { type: "string" }, submit_selector: { type: "string" } }, ["fields"]),
   toolDef("browser_select_option", "Select an option in a <select>.", { selector: { type: "string" }, value: { type: "string" } }, ["selector", "value"]),
   toolDef("browser_press_key", "Dispatch a keyboard key.", { key: { type: "string" }, selector: { type: "string" } }, ["key"]),
   toolDef("browser_get_attribute", "Read an attribute of an element.", { ref: { type: "string" }, selector: { type: "string" }, attribute: { type: "string" } }, ["attribute"]),
