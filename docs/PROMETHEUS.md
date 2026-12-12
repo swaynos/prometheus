@@ -7,11 +7,31 @@ OpenCode runs the tools and controls goal continuation.
 
 ```text
 /spike or /grill-me -> ctx.session.prompt -> current Plan/Build session -> native tools -> prometheus_record
+@delivery-plan -> full delivery plan in chat -> copy-ready /goal prompt (not execution)
 native /goal <objective> -> OpenCode continuation and review
 prometheus_verify start -> permission admission -> workspace manifest -> fresh Build evaluator -> tool evidence -> report
 ```
 
 Prometheus does not replace native tools, start shell processes, switch the active agent, or run a repair loop.
+
+## Planning handoff
+
+Use `@delivery-plan` after settling on a direction. It consolidates relevant
+decisions, inspects the starting position, and defines the work and evidence
+needed to reach the intended outcome. A revised plan replaces the previous
+proposal coherently. The final `Goal` block contains at most three paragraphs
+and introduces no new requirements.
+
+The skill does not invoke the printed command, start a goal, or perform project
+work. The user starts execution through native `/goal`. Investigation, planning,
+verification, and check-ins remain independently usable rather than mandatory
+workflow stages. Implementation methods may change without converting a plan
+into extra permission boundaries.
+
+Plans remain in chat unless saving is requested and permitted. A different
+session needs the full plan or an accessible verified saved copy; the concise
+goal does not preserve all delivery detail. Existing user definitions of either
+bundled skill take precedence, and unloading removes only plugin registrations.
 
 ## Storage keys
 

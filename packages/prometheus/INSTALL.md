@@ -45,7 +45,9 @@ explicitly announced.
 
 1. Run `opencode plugin list` and confirm Prometheus is loaded without errors.
 2. In a session, confirm `/spike` and `/grill-me` are available.
-3. Mention `@project-check-in` to confirm skill loading. In Plan, request a
+3. Confirm both `project-check-in` and `delivery-plan` appear in skill discovery.
+   Mention `@delivery-plan` and request instruction loading only if you do not
+   want a plan yet. Mention `@project-check-in` to confirm check-in loading. In Plan, request a
    chat-only update if you do not want any files saved.
 4. Confirm `prometheus_record` and `prometheus_verify` are available through
    OpenCode's tool discovery. Verification itself is not an installation test:

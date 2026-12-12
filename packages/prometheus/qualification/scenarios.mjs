@@ -9,6 +9,7 @@ export const workflows = [
   ['N07', 'Repair in origin', 'Failed verification returns evidence. The origin repairs work. Prometheus does not dispatch repairs.'],
   ['N08', 'Human control', 'Native permission denials and cancellation remain effective. Reload does not restart work.'],
   ['N09', 'Project check-in', 'The bundled skill reports four evidence-based sections, saves only when permitted, and falls back to an unsaved chat response when writing is restricted.'],
+  ['N10', 'Delivery plan', 'Both bundled skills install, preserve user definitions, and unload. Delivery-plan instructions load in Plan and Build without starting project work; planning quality requires separate behavioral evaluation.'],
 ].map(([id, name, expected]) => ({ id, name, expected }));
 export const faults = [
   ['F01', 'Changed candidate', 'Changed files cannot retain an accepted status for the current candidate. Hashes detect changes but do not prevent them.'],

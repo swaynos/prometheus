@@ -24,6 +24,19 @@ Prometheus also provides `prometheus_record` for findings and decisions, and `pr
 
 The plugin includes the `project-check-in` skill for four-section, evidence-based project updates. When native permissions allow, it saves each check-in as a new timestamped Markdown file or appends a section when requested. In Plan, read-only, or permission-denied contexts, it provides the update in chat and says it was not saved; it does not run project checks or change task or reminder state. Existing user or project skills with the same ID are preserved. See the [package guide](packages/prometheus/README.md#project-updates).
 
+## Delivery plans
+
+Once you agree on a direction, mention `@delivery-plan` to get a complete,
+end-to-end plan in clear technical English. It consolidates decisions and
+corrections, sequences the work, and defines observable completion checks.
+Each execution-ready plan ends with a copy-ready `/goal` prompt of at most three
+paragraphs. The skill does not start execution. Plans appear in chat; saving is
+optional and requires your request and native permission.
+
+The skill ships with the plugin. No separate skill installation is needed.
+See the [planning guide](packages/prometheus/README.md#delivery-plans) for handoff
+and revision examples.
+
 ## Browser integration
 
 The optional managed browser runs separately from Prometheus goals. See the [browser operations guide](docs/BROWSER-OPERATIONS.md) for installation, configuration, and recovery.

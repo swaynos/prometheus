@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Add the bundled `delivery-plan` skill for complete planning, measurable
+  acceptance, and a copy-ready goal of at most three paragraphs.
+- Preserve user definitions independently for both bundled skills.
+- Add native loading, reload, unload, clean-install coverage, and synthetic
+  planning evaluation scenarios. Live-model planning quality requires separate
+  approved evaluation.
+
 ## 0.2.0
 
 - Native OpenCode V2 investigation commands: `/spike` and `/grill-me`.

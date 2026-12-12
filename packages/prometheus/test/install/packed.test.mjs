@@ -20,7 +20,7 @@ test('a clean packed installation loads and unloads its bundled features', { tim
   const [archive] = JSON.parse(stdout);
   assert.ok(archive.size > 0);
   const files = archive.files.map(file => file.path);
-  for (const required of ['index.mjs', 'src/index.mjs', 'skills/project-check-in/SKILL.md', 'LICENSE']) {
+  for (const required of ['index.mjs', 'src/index.mjs', 'skills/project-check-in/SKILL.md', 'skills/delivery-plan/SKILL.md', 'LICENSE']) {
     assert.ok(files.includes(required), `Missing packaged file: ${required}`);
   }
   assert.ok(!files.some(file => /(^|\/)(node_modules|\.env|proxies\.txt)(\/|$)/.test(file)));
@@ -54,10 +54,11 @@ test('a clean packed installation loads and unloads its bundled features', { tim
       const unload = await plugin.setup(h.ctx);
       assert.deepEqual(commands.map(x => x.name).sort(), ['grill-me', 'spike']);
       assert.deepEqual(tools.map(x => x.name).sort(), ['prometheus_record', 'prometheus_verify']);
-      assert.deepEqual(h.skills.map(x => x.id), ['project-check-in']);
-      const skill = h.skills[0];
-      assert.ok(skill.path.startsWith(${JSON.stringify(installed + path.sep)}));
-      assert.ok(fs.readFileSync(skill.path, 'utf8').includes(skill.content));
+      assert.deepEqual(h.skills.map(x => x.id), ['project-check-in', 'delivery-plan']);
+      for (const skill of h.skills) {
+        assert.ok(skill.path.startsWith(${JSON.stringify(installed + path.sep)}));
+        assert.ok(fs.readFileSync(skill.path, 'utf8').includes(skill.content));
+      }
       assert.equal(h.prompts.length, 0);
       await unload();
       assert.deepEqual(commands, []);

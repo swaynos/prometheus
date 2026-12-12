@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import plugin from '../src/index.mjs';
-import { projectCheckInSkill } from '../src/skills.mjs';
+import { bundledSkills, projectCheckInSkill } from '../src/skills.mjs';
 import { fixture } from './helpers.mjs';
 
 test('the bundled project check-in keeps the four questions and preservation rules', () => {
@@ -49,7 +49,7 @@ test('plugin setup registers the skill without starting work, and unload removes
   const h = await fixture(t);
   const cleanup = await plugin.setup(h.ctx);
   t.after(cleanup);
-  assert.deepEqual(h.skills, [projectCheckInSkill()]);
+  assert.deepEqual(h.skills, bundledSkills());
   assert.equal(h.prompts.length, 0);
   assert.equal(h.synthetics.length, 0);
   assert.equal(h.sessions.size, 1);
@@ -59,14 +59,35 @@ test('plugin setup registers the skill without starting work, and unload removes
   assert.ok(h.disposed.includes('skill'));
 });
 
-for (const autoinvoke of [true, false]) test(`an existing project-check-in skill is preserved with autoinvoke=${autoinvoke}`, async t => {
-  const custom = { ...projectCheckInSkill(), name: 'Local check-in', content: 'Keep this user instruction.', autoinvoke };
+for (const bundled of bundledSkills()) for (const autoinvoke of [true, false]) test(`an existing ${bundled.id} skill is preserved with autoinvoke=${autoinvoke}`, async t => {
+  const custom = { ...bundled, name: 'Local skill', content: 'Keep this user instruction.', autoinvoke };
   const unrelated = { ...custom, id: 'unrelated' };
   const h = await fixture(t, { skills: [custom, unrelated] });
   const cleanup = await plugin.setup(h.ctx);
   t.after(cleanup);
-  assert.deepEqual(h.skills, [custom, unrelated]);
+  assert.deepEqual(h.skills, [custom, unrelated, ...bundledSkills().filter(skill => skill.id !== bundled.id)]);
   assert.equal(h.skills[0], custom);
   await cleanup();
   assert.deepEqual(h.skills, [custom, unrelated]);
+});
+
+test('every bundled definition has metadata and readable package-relative content', () => {
+  const skills = bundledSkills();
+  assert.deepEqual(skills.map(skill => skill.id), ['project-check-in', 'delivery-plan']);
+  for (const skill of skills) {
+    assert.equal(skill.name, skill.id);
+    assert.ok(skill.description.trim());
+    assert.equal(skill.autoinvoke, true);
+    assert.ok(path.isAbsolute(skill.path));
+    assert.equal(skill.content, fs.readFileSync(skill.path, 'utf8').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').trim());
+  }
+});
+
+test('both existing definitions remain unchanged and unrelated skills survive unload', async t => {
+  const custom = bundledSkills().map(skill => ({ ...skill, content: 'Local instructions.', autoinvoke: false }));
+  const h = await fixture(t, { skills: [...custom] });
+  const cleanup = await plugin.setup(h.ctx);
+  assert.deepEqual(h.skills, custom);
+  await cleanup();
+  assert.deepEqual(h.skills, custom);
 });

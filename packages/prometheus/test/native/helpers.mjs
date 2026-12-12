@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 export const packageRoot = path.resolve(import.meta.dirname, '../..');
 const exec = promisify(execFile);
 
-export async function isolated(t, { handler, packed = false } = {}) {
+export async function isolated(t, { handler, packed = false, projectSkills = {} } = {}) {
   const base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'prometheus-native-'));
   const root = fs.mkdirSync(path.join(base, 'project'), { recursive: true });
   const home = fs.mkdirSync(path.join(base, 'home'), { recursive: true });
@@ -33,6 +33,14 @@ export async function isolated(t, { handler, packed = false } = {}) {
     }
     fs.rmSync(base, { recursive: true, force: true });
   });
+  // Seed discovery inputs before the server starts, rather than racing its
+  // initial location scan and filesystem watchers.
+  for (const [id, source] of Object.entries(projectSkills)) {
+    assert.match(id, /^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+    const directory = path.join(root, '.opencode/skills', id);
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, 'SKILL.md'), source);
+  }
   let runtime = packageRoot;
   if (packed) {
     const packedResult = await exec('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', base], { cwd: packageRoot, timeout: 30000 });

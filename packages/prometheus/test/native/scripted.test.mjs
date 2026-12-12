@@ -4,6 +4,34 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isolated, tool, promptText, until } from './helpers.mjs';
 
+for (const agent of ['plan', 'build']) test(`the packed delivery plan loads in ${agent} without starting project work`, { timeout: 90000 }, async t => {
+  let step = 0;
+  const h = await isolated(t, { packed: true, handler: input => {
+    if (step++ === 0) {
+      assert.match(promptText(input), /delivery-plan/);
+      return tool(input, 'skill', { id: 'delivery-plan' });
+    }
+    const text = promptText(input);
+    assert.match(text, /# Delivery plan/);
+    assert.match(text, /## Finish with the goal/);
+    assert.match(text, /This is planning, not permission to implement/);
+    // The provider is scripted: this verifies instruction delivery, not judgment.
+    return { text: 'The delivery-plan instructions loaded. No plan generation or project work was attempted.' };
+  } });
+  const session = await h.create(agent, [{ action: 'skill', resource: 'delivery-plan', effect: 'allow' }]);
+  await h.request(`/api/session/${session.id}/prompt`, { text: 'Load delivery-plan only. Do not generate a plan, write files, or start work.' });
+  await h.wait(session.id);
+  const context = (await h.request(`/api/session/${session.id}/context`)).data;
+  const calls = context.filter(message => message.type === 'assistant').flatMap(message => message.content)
+    .filter(part => part.type === 'tool');
+  assert.deepEqual(calls.map(part => part.name), ['skill']);
+  assert.equal(calls[0].state.status, 'completed');
+  assert.ok(step >= 2);
+  assert.deepEqual(fs.readdirSync(h.root), []);
+  assert.equal((await h.request(`/api/session?parentID=${session.id}`)).data.length, 0);
+  assert.equal((await h.request(`/api/command`)).data.filter(command => command.name === 'goal').length, 1);
+});
+
 test('the packed project check-in loads through the native skill tool', { timeout: 90000 }, async t => {
   let step = 0;
   const h = await isolated(t, { packed: true, handler: input => {

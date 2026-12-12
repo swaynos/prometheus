@@ -12,6 +12,7 @@ Start with the [project overview](../README.md), the [package guide](../packages
 | [Installation lifecycle](../packages/prometheus/INSTALL.md) | Release installation, updates, rollback, removal, and publishing |
 | [Runtime reference](PROMETHEUS.md) | Execution flow, storage keys, candidate manifest, and interruption rules |
 | [Verification guide](VERIFICATION.md) | Automated tests, required scenarios, live-model tests, and acceptance limits |
+| [Planning evaluation](DELIVERY-PLAN-EVALUATION.md) | Synthetic delivery-plan cases and an approved comparison against manual planning |
 
 ## Browser integration
 

@@ -8,6 +8,7 @@ Each section states what the plugin must preserve, provide, or prohibit.
 - Use `/spike` for technical investigation and `/grill-me` to clarify user decisions.
 - Provide records through `prometheus_record` and independent verification through `prometheus_verify`.
 - Include the `project-check-in` skill for timestamped, evidence-based project updates.
+- Include the `delivery-plan` skill for complete delivery plans and concise native goal handoffs.
 - Leave execution, tool dispatch, permissions, and `/goal` continuation to OpenCode.
 - Do not provide another agent loop, a custom shell runner, or an OS sandbox.
 - Keep the managed browser runtime and human-invoked `/browser` command separate.
@@ -95,3 +96,18 @@ Each section states what the plugin must preserve, provide, or prohibit.
 - Use existing test results. Do not run tests, builds, project commands, application code, deployments, or other project work to produce a check-in; describe how to measure unverified work instead.
 - In Plan, read-only, or permission-denied contexts, do not bypass restrictions with another tool, agent, or path. Provide the check-in in chat when possible, state that it was not saved, and explain why.
 - Follow project instructions and native permissions. A check-in does not authorize goal execution, delegation, or changes to task, issue, or reminder state.
+
+## 7. Delivery plan skill
+
+- Bundle `skills/delivery-plan/SKILL.md` and register it through the native skill API with `project-check-in`. Preserve existing same-ID definitions independently, including hidden definitions. Dispose registrations on unload without changing user files.
+- Use it to finalize an agreed direction, consolidate feedback, or revise a complete plan. Do not use it for brainstorming, status updates, short explanations, summary-only requests, or implementation.
+- Reconcile relevant available discussion and project evidence. Preserve accepted requirements and later corrections. Distinguish facts, assumptions, proposals, references, and user authority. Do not invent prior context, results, approved thresholds, or saved artifacts.
+- Challenge material defects in the direction without routinely reopening settled decisions. Investigate discoverable facts, recommend routine engineering choices, and ask only consequential questions. Unresolved objective-level contradictions must not produce an execution-ready goal.
+- Plan backwards from observable success. Include all necessary delivery stages, dependencies, early risk checks, integration, failure handling, and the final demonstration. Keep detail proportionate and justify each workstream through the objective.
+- Define appropriate measurement methods, conditions, pass criteria, and evidence for material requirements. Prefer baseline-failing reproductions for defects. Identify credible false substitutes for success. Proposed thresholds remain proposals until accepted.
+- Use clear technical prose, consistent names, concrete steps, and exact technical identifiers. Do not name an external writing standard unless requested. On revision, provide one reconciled full plan rather than scattered amendments.
+- End each execution-ready plan with `Goal` and one text code block starting with `/goal `. Its content has at most three prose paragraphs: outcome and scope; measurements and acceptance; essential constraints and completion rule when needed. Introduce no new requirements; place nothing after the block.
+- Keep the full plan available for execution. For another session, reference a verified saved path or explain before the goal that the full plan must accompany it. Do not assume shared context or unlimited retention.
+- Present plans in chat. Save only when requested and permitted, respecting the authorized destination, existing content, and native Plan restrictions. Report saved paths only after verified writes. If blocked, explain; do not bypass restrictions through other tools, paths, or agents.
+- Planning does not authorize implementation, goal invocation, tests, builds, application execution, paid trials, configuration changes, publication, or changes to task state. Delegate only when separately requested. Preserve native permissions and OpenCode goal ownership.
+- A plan's proposed methods are revisable, not additional permission boundaries. Preserve the user's objective, explicit constraints, and acceptance conditions without imposing arbitrary approval gates.

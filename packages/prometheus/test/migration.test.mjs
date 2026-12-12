@@ -32,5 +32,7 @@ test('old campaign arguments fail before service discovery or model execution', 
   const { stdout } = await exec(process.execPath, ['qualification/catalog.mjs'], { cwd: packageRoot });
   const catalog = JSON.parse(stdout);
   assert.ok(catalog.workflows.some(item => item.id === 'N05'));
+  assert.ok(catalog.workflows.some(item => item.id === 'N10'));
+  assert.equal(catalog.deliveryPlans.length, 13);
   assert.match(catalog.note, /No service or model work occurred/);
 });

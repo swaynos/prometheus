@@ -4,7 +4,7 @@ import { commandInstructions } from './prompts.mjs';
 import { Records } from './records.mjs';
 import { Verification } from './verification.mjs';
 import { recordSchema, verificationSchema } from './contracts.mjs';
-import { projectCheckInSkill } from './skills.mjs';
+import { bundledSkills } from './skills.mjs';
 
 async function setup(ctx) {
   requireOpenCodeVersion(ctx.app.version);
@@ -16,10 +16,10 @@ async function setup(ctx) {
   const collisions = existing.filter(command => commands.includes(command.name));
   if (collisions.length) throw new Error(`Prometheus did not replace existing commands: ${collisions.map(c => c.name).join(', ')}.`);
 
-  const checkIn = projectCheckInSkill();
+  const skills = bundledSkills();
   registrations.push(await ctx.skill.transform(editor => {
     // Keep user and project definitions, including skills hidden from autoinvocation.
-    if (!editor.get(checkIn.id)) editor.add(checkIn);
+    for (const skill of skills) if (!editor.get(skill.id)) editor.add(skill);
   }));
 
   registrations.push(await ctx.command.transform(editor => {
