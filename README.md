@@ -12,6 +12,10 @@ Install Prometheus using the [package guide](packages/prometheus/README.md), the
 /goal Implement the agreed migration and verify its acceptance criteria.
 ```
 
+See the [installation lifecycle guide](packages/prometheus/INSTALL.md) for
+versioned releases, updates, rollback, and removal. Bundled skills install
+with the plugin; the optional browser integration is installed separately.
+
 `/spike` investigates with the tools available to your session. `/grill-me` helps resolve decisions that affect the work. Neither command starts implementation. When you are ready, give OpenCode's native `/goal` an explicit objective.
 
 Prometheus also provides `prometheus_record` for findings and decisions, and `prometheus_verify` for independent candidate verification. Verification uses a fresh evaluator session and completed tool results; it is not an OS sandbox or an automatic repair loop.
@@ -36,6 +40,7 @@ Run the automated tests from the repository root:
 ```sh
 npm run test:controller
 npm run test:controller:native
+npm run test:install
 npm test
 ```
 

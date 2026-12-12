@@ -8,10 +8,11 @@
   "engines": { "node": ">=22.22.2 <25" },
   "prometheus": { "openCodeMajorVersion": 2, "minimumOpenCodeVersion": "2.2.1" },
   "exports": { ".": "./index.mjs" },
-  "files": ["index.mjs", "src/", "skills/", "qualification/", "README.md"],
+  "files": ["index.mjs", "src/", "skills/", "qualification/", "README.md", "INSTALL.md", "CHANGELOG.md", "LICENSE"],
   "scripts": {
     "test": "node --test --test-concurrency=2 test/*.test.mjs",
     "test:native": "node --test test/native/*.test.mjs",
+    "test:install": "node --test test/install/*.test.mjs",
     "qualify": "node qualification/run.mjs",
     "qualification:catalog": "node qualification/catalog.mjs"
   },

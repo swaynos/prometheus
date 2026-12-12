@@ -10,6 +10,7 @@ Run these commands from the repository root:
 ```sh
 npm run test:controller
 npm run test:controller:native
+npm run test:install
 npm test
 npm run docs:check
 git diff --check
@@ -19,6 +20,7 @@ git diff --check
 | --- | --- |
 | `test:controller` | Plugin registration, version restrictions, storage, manifests, verification, check-in skill content and lifecycle, and read-only v0.1 database inspection |
 | `test:controller:native` | A packed plugin in isolated OpenCode services with a local scripted provider on Linux or macOS; check-in skill registration, precedence, and scripted loading |
+| `test:install` | Fresh archive extraction and production dependency installation; packaged entrypoint, license, commands, tools, skill file paths, and unload cleanup using a fixture context |
 | `test` | Browser integration tests |
 | `docs:check` | Local Markdown links and section references |
 | `npm --prefix packages/prometheus run qualification:catalog` | Machine-readable scenario catalog from `packages/prometheus/qualification/scenarios.mjs` |

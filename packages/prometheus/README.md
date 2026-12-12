@@ -1,12 +1,17 @@
 # OpenCode Prometheus package
 
 Use Prometheus to investigate questions, clarify decisions, and verify candidates with OpenCode V2.
-It provides `/spike`, `/grill-me`, `prometheus_record`, `prometheus_verify`, and the `project-check-in` skill under the [GPL-3.0-only license](../../LICENSE).
+It provides `/spike`, `/grill-me`, `prometheus_record`, `prometheus_verify`, and the `project-check-in` skill under the [GPL-3.0-only license](LICENSE).
 
 ## Compatibility and installation
 
 Use stable OpenCode **>=2.2.1 <3.0.0** and Node **>=22.22.2 <25**.
 The package pins `@opencode/plugin` and `@opencode/client` to `2.2.1`.
+
+For releases, upgrades, rollback, and removal, use the [installation guide](INSTALL.md).
+Bundled skills install and update with the plugin, not separately.
+
+For development from a local checkout:
 
 1. From the repository root, install dependencies:
 
@@ -40,7 +45,7 @@ It names measurement sources and separates verified results from plans, unknowns
 
 The skill does not run tests, builds, project commands, or application code to produce a check-in. It reports existing evidence and describes how to measure unverified work. In Plan, read-only, or permission-denied contexts, it must not try another tool, agent, path, or method to bypass the restriction: it provides the update in the conversation when possible and clearly says it was not saved. If the project, destination, or local time zone is unclear, it asks rather than guessing. It reports a saved path only after the write succeeds and the resulting content is verified.
 
-To install from an archive, run `npm pack` in the package directory and extract the archive. Run `npm install --omit=dev --ignore-scripts` in the extracted `package/` directory, then register its absolute path as above.
+For archive installation, checksum verification, and release management, see the [installation guide](INSTALL.md).
 
 ## Commands and tools
 

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn, execFile } from 'node:child_process';
@@ -9,7 +10,7 @@ export const packageRoot = path.resolve(import.meta.dirname, '../..');
 const exec = promisify(execFile);
 
 export async function isolated(t, { handler, packed = false } = {}) {
-  const base = fs.mkdtempSync('/tmp/opencode/prometheus-native-');
+  const base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'prometheus-native-'));
   const root = fs.mkdirSync(path.join(base, 'project'), { recursive: true });
   const home = fs.mkdirSync(path.join(base, 'home'), { recursive: true });
   const config = fs.mkdirSync(path.join(home, 'config'), { recursive: true });

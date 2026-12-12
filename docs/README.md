@@ -9,6 +9,7 @@ Start with the [project overview](../README.md), the [package guide](../packages
 | [Project overview](../README.md) | Commands, workflow, and basic verification |
 | [Specification](../SPEC.md) | Product requirements and acceptance limits |
 | [Package guide](../packages/prometheus/README.md) | Installation, compatibility, tool inputs, and v0.1 migration |
+| [Installation lifecycle](../packages/prometheus/INSTALL.md) | Release installation, updates, rollback, removal, and publishing |
 | [Runtime reference](PROMETHEUS.md) | Execution flow, storage keys, candidate manifest, and interruption rules |
 | [Verification guide](VERIFICATION.md) | Automated tests, required scenarios, live-model tests, and acceptance limits |
 
