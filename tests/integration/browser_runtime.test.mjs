@@ -44,6 +44,29 @@ test("headed capture uses the same selected channel", () => {
   assert.deepEqual(browserLaunchOptions({ channel: "chromium" }, false), { headless: false, channel: "chromium" });
 });
 
+test("native headed Chrome preserves its UA and client hints instead of synthesizing an identity", async () => {
+  for (const executionMode of ["headed", "headless"]) {
+    let applied;
+    const context = { addInitScript: async () => {} };
+    const browser = {
+      version: () => "158.0.8127.108",
+      newContext: async options => { applied = options; return context; },
+      close: async () => {},
+    };
+    const engine = { launch: async () => browser };
+    const config = { channel: "chrome", executionMode };
+    await createTaskContext(engine, config);
+    if (executionMode === "headed") {
+      assert.equal(Object.hasOwn(applied, "userAgent"), false, "native headed identity must not be overridden");
+    } else {
+      assert.match(applied.userAgent, /Chrome\/158/);
+      assert.doesNotMatch(applied.userAgent, /HeadlessChrome/);
+    }
+    await createTaskContext(engine, { ...config, contextOptions: { userAgent: "Explicit test identity" } });
+    assert.equal(applied.userAgent, "Explicit test identity", "explicit caller identity remains unchanged");
+  }
+});
+
 test("virtual-display mode selects headed task execution without changing human login", () => {
   const config = validateBrowserConfig({ channel: "chrome", executionMode: "virtual-display" });
   assert.equal(browserLaunchOptions(config).headless, false);

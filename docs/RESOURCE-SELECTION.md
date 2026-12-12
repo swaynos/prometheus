@@ -109,6 +109,9 @@ npm run browser:profiles -- sample campaign-001 --engine chromium --os Linux --d
 ```
 
 - Without `profile` or `identityProfile`, the runtime retains the native host browser identity.
+- Native headed Chromium sessions leave the user agent unset so Chrome supplies
+  its own coherent UA and client hints. Headless sessions retain UA cleanup;
+  explicitly configured user agents and emulation profiles remain overrides.
 - A `profile` sets user agent, viewport, screen, scale, mobile, and touch options together.
   Conflicting `contextOptions` stop validation.
 - Firefox and WebKit presets require `channel: "default"`.
@@ -312,6 +315,15 @@ A page preview is not a delivered file.
 An existing image is not success.
 
 ### Interruption and denial
+
+`browser_status.backgroundAccessFailures` reports up to 20 recent, distinct
+HTTP 401/403 fetch/XHR failures for the active document, including cross-origin
+API calls. URLs omit queries and fragments; headers and bodies are never read.
+These observations are separate from document-level `lastDenial`: a page loading
+with HTTP 200 does not establish working login, and background failures alone
+neither establish a page-wide denial nor authorize a retry. Navigation clears
+these observations. Collection pauses during human control and handback inspection;
+handback discards earlier observations.
 
 Report proxy connection errors and HTTP 407 as proxy failures.
 On HTTP 401/403 or a Cloudflare challenge, inspect `lastDenial` in `browser_status`:

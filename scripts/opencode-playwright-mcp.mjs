@@ -129,6 +129,7 @@ const frameIds = new Map();
 const references = new Map();
 const navigationStatuses = new WeakMap();
 const pendingNavigationResponses = new WeakMap();
+const backgroundAccessFailures = new WeakMap();
 let refCounter = 0;
 let activeRequest = null;
 let bindingRevision = 0;
@@ -179,14 +180,28 @@ function registerPage(page) {
         bindingRevision++;
         navigationStatuses.delete(page);
         pendingNavigationResponses.delete(page);
+        backgroundAccessFailures.delete(page);
       }
     } catch { /* Detached frames cannot establish navigation evidence. */ }
   });
   page.on("response", response => {
     try {
-      if (response.request().isNavigationRequest() && response.frame() === page.mainFrame()) {
+      const request = response.request();
+      if (request.isNavigationRequest() && response.frame() === page.mainFrame()) {
         const evidence = { url: response.url(), status: response.status() };
         pendingNavigationResponses.set(page, evidence);
+      }
+      // A successful document can still have denied login/API calls. Report
+      // bounded metadata only, separately from document denial/retry policy.
+      if (!humanControl && !inspectionRequired && ["fetch", "xhr"].includes(request.resourceType()) && [401, 403].includes(response.status())) {
+        const url = sanitizeDenialUrl(response.url());
+        if (!url) return;
+        const failure = { url, status: response.status(), resourceType: request.resourceType() };
+        const failures = backgroundAccessFailures.get(page) || [];
+        const previous = failures.findIndex(entry => entry.url === url && entry.status === failure.status && entry.resourceType === failure.resourceType);
+        if (previous >= 0) failures.splice(previous, 1);
+        failures.push(failure);
+        backgroundAccessFailures.set(page, failures.slice(-20));
       }
     } catch { /* A detached frame is not evidence. */ }
   });
@@ -1012,6 +1027,7 @@ const HANDLERS = {
     if (browser !== owner.browser || context !== owner.context || !browser?.isConnected() || owner.page.isClosed() || pages[activeIndex] !== owner.page) throw new Error("original task page or context unavailable; close the task");
     if (TASK_CONFIG.proxy) verifyTaskSessionOwner(CONFIG_DIR, TASK_CONFIG, owner.generation, proxySession?.ownerId);
     for (const p of pages) for (const frame of p.frames()) invalidateFrame(frame);
+    for (const p of pages) backgroundAccessFailures.delete(p);
     frameIds.clear();
     consoleMessages.length = 0;
     verifiedOrigins.clear();
@@ -1131,6 +1147,8 @@ const HANDLERS = {
       browserVersion: browser?.version() ?? null,
       contextOpen: Boolean(context),
       ...(lastDenial ? { lastDenial } : {}),
+      ...(pageOpen && backgroundAccessFailures.get(page)?.length
+        ? { backgroundAccessFailures: backgroundAccessFailures.get(page) } : {}),
       ...(takeoverLost ? { control: "session_lost" } : {}),
       ...(recoveryRequired ? { recovery: "explicit_navigation_required" } : {}),
       pageOpen,

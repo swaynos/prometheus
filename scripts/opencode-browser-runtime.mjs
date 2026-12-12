@@ -834,7 +834,11 @@ export async function createTaskContext(chromium, config, engines, options = {})
     }
     browser = await browserType.launch(launchOptions);
     const browserVersion = browser.version?.() ?? null;
-    if ((configuredProfile(selected)?.engine ?? "chromium") === "chromium" && !contextOptions.userAgent) {
+    // Headed Chrome already supplies a coherent native identity. Even an
+    // identical-looking UA string makes Playwright synthesize client hints
+    // (for example x86/macOS 10_15_7 on an ARM Mac). Only headless execution
+    // needs the existing HeadlessChrome cleanup.
+    if (launchOptions.headless && (configuredProfile(selected)?.engine ?? "chromium") === "chromium" && !contextOptions.userAgent) {
       contextOptions.userAgent = nativeChromiumUserAgent(browserVersion, process.platform, selected.channel);
     }
     const context = await browser.newContext(contextOptions);
