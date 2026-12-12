@@ -42,3 +42,7 @@ test-results/
 playwright-report/
 blob-report/
 *.har
+
+# context archives
+/*-context.tar.gz
+/*-context.md
