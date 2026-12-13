@@ -1,6 +1,9 @@
 node_modules/
 *.log
 
+# Local demonstration projects and captures
+/demos/
+
 # Local credentials
 .env
 .env.*

@@ -10,6 +10,16 @@ Write for the reader. Lead with the information they need, use familiar words an
 - Describe expected results and recovery when they are useful.
 - Link to the primary reference rather than duplicating long procedures.
 
+## Images
+
+- Keep demo projects and working captures in the root `/demos/` directory; it is local-only and is not committed.
+- Commit static documentation images under `docs/images/`. Use lowercase, hyphenated filenames and organize images into feature-specific subdirectories when useful.
+- Prefer PNG for screenshots and SVG for diagrams. Reference images with paths relative to the Markdown file:
+
+  ```markdown
+  ![Browser demonstration](images/browser/demo.png)
+  ```
+
 ## Precision
 
 - Use **must** for requirements, **must not** for prohibitions, **may** for permission, and **should** for recommendations.
