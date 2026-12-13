@@ -27,6 +27,7 @@ The browser runtime runs separately from goal execution and installs under `<con
 | [Operations guide](BROWSER-OPERATIONS.md) | Installation, proxy setup, migration, updates, rollback, and verification |
 | [Proxy specification](BROWSER-PROXY-SPEC.md) | Proxy requirements and acceptance criteria |
 | [Proxy design](BROWSER-PROXY-LLD.md) | Parser, storage, identities, lifecycle, routing, and tests |
+| [Browser login troubleshooting](BROWSER-LOGIN-TROUBLESHOOTING.md) | Login diagnostic distinctions, safe comparisons, and evidence limitations |
 
 ## Documentation maintenance
 
