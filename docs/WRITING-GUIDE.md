@@ -20,6 +20,13 @@ Write for the reader. Lead with the information they need, use familiar words an
   ![Browser demonstration](images/browser/demo.png)
   ```
 
+- Use short GIFs when motion is necessary to explain a sequence. Provide a
+  readable static or text alternative, review playback at documentation
+  width, and identify illustrative footage as such.
+- Record only explicitly approved windows and content. Exclude credentials,
+  authentication state, and private authorization decisions; inspect source
+  footage before publishing. Keep raw recordings outside the repository.
+
 ## Precision
 
 - Use **must** for requirements, **must not** for prohibitions, **may** for permission, and **should** for recommendations.
