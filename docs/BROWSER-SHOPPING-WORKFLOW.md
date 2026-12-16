@@ -2,25 +2,25 @@
 
 ## Purpose
 
-Use this procedure to verify a product, make an approved cart change, and hand the existing browser to the user.
+Use this procedure to verify a product and make an approved cart change.
+The user reviews the cart and checks out independently. Managed interactive task
+browsing is unsupported.
 It uses `prometheus-browser` tools rather than an automated retailer integration.
 
 Before work, select the backend, mode, authentication, and recording under the browser reference and applicable policy.
 Use a dedicated automation profile.
 Before changing a real cart, obtain explicit approval for the exact product, variant, quantity, and intended change.
 
-## Prerequisites for human control
+## Authentication and manual review
 
-Before launch, obtain the user's explicit selection of managed `executionMode: "headed"`.
-Require a dedicated automation profile and a graphical session that the user can access.
-Do not change mode after denial.
+Use automatic managed browser routing. Existing authentication is preferred.
+Human login uses a separate ordinary Chrome window without prior debugging.
+Close that window and confirm once before headless capture and task restoration.
+Do not complete the cart task in the login window.
 
-Managed takeover keeps the same task browser, page, proxy owner, and named generation without transferring state to another context.
-A headless task browser does not support human interaction and cannot convert to headed mode.
-If takeover is unavailable, stop and report the limit. Do not close and reopen the browser to obtain takeover.
-
-Linux virtual-display does not automatically provide a human-accessible desktop and is not accepted for this takeover.
-The headed login helper captures authentication in a **separate context**, which does not contain the live cart.
+A server-persisted cart may be available when the user signs in independently in
+their own browser. A session-only cart may not be transferable. Report that limit;
+do not promise a cart handoff or convert the headless task into a visible browser.
 
 Do not export storage, cookies, or credentials.
 When a proxy is configured or user-requested, never bypass it to direct routing.
@@ -78,7 +78,7 @@ A session generation pins one configured endpoint, not a guaranteed exit IP.
     Inspect every line and quantity.
     Confirm the exact product, variant, quantity, and absence of unexpected lines.
     If evidence is unavailable or conflicting, report the result as unverified.
-15. Pause for the human handoff below.
+15. Stop automation and explain how the user can review the cart independently.
     Cart approval does not authorize checkout.
     Never automate checkout, payment, or order placement.
 
@@ -87,48 +87,26 @@ After connection loss, Chromium or the transport can repeat a request, including
 
 ## Managed task handoff and handback
 
-1. After exact cart verification, obtain the user's actual consent.
-2. Call `browser_takeover` with `user_requested: true`.
-   The boolean records consent as a declaration, not proof of a person's identity.
-   The queued call starts after earlier operations finish.
-   If a mutation was interrupted, reconcile its unknown outcome first.
-3. On success, tell the user that they control the existing window.
-   Ask them to finish manually and remove visible payment data or other secrets before returning control.
-   End the turn.
-4. During takeover, do not record, poll, or automate.
-   The runtime rejects agent tools except metadata-only status, close, and handback.
-   Do not close the browser while the user works.
-5. Only after explicit user confirmation, call `browser_handback` with `user_confirmed: true`.
-   This declaration does not authenticate the user.
-   A closed original page, lost context, or changed proxy generation or owner stops handback.
-6. Before other actions, call `browser_snapshot` on the original page.
-   Inspect only non-secret content.
-   If inspection could expose sensitive data, do not resume.
-
-Handoff does not prove checkout or order completion.
+`browser_takeover` and `browser_handback` are not supported in managed catalogs.
+Only the login ceremony presents a visible window. Do not open a headed task
+browser to complete checkout or to work around a failed authenticated task.
+Manual review does not prove checkout or order completion.
 
 ## User-selected external CDP browser
 
-This procedure applies only if the user independently selected and supplied a human-accessible external CDP task browser.
-
-1. Establish that the user can access the actual page and that the workflow permits human control.
-2. Pause all agent actions. Leave that page open.
-3. Wait for explicit return of control. Do not poll.
-4. Inspect the page before further action.
-
-External CDP does not support managed proxy configuration.
-It is not a fallback or conversion of a managed task.
-Do not start or reconfigure it to bypass denial.
+A stored CDP endpoint is not used for managed tasks or login. The native adapter
+does not attach to personal Chrome. Separate explicitly selected backends remain
+subject to their own procedures and the shared resource-selection safeguards.
+Do not start or reconfigure another backend to bypass denial.
 Never automate checkout, payment, or order placement.
 
 ## Verification
 
 ```sh
-node --test tests/integration/browser_shopping_workflow.test.mjs tests/integration/browser_takeover.test.mjs
+node --test tests/integration/browser_shopping_workflow.test.mjs tests/integration/browser_managed_mcp.test.mjs
 ```
 
 The cart test uses synthetic server-backed cart data.
-The takeover test substitutes a launch to exercise the control gate with a real headless browser and local proxy lease.
-It does not use a human-visible desktop.
+The managed routing tests verify that interactive task tools are absent.
 **No real storefront cart or checkout has been qualified.**
-Neither test qualifies live retailer layout, real stock, a real proxy provider, or a human handoff.
+Neither test qualifies live retailer layout, real stock, a real proxy provider, or manual checkout.

@@ -8,6 +8,7 @@ import { lstat, mkdir, writeFile, open, realpath } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { loadStateForOrigin, listStates } from "./opencode-browser-state.mjs";
+import { routeBrowser, taskRoleConfig, classifyRestoration, fallbackScopeMatches } from "./opencode-browser-routing.mjs";
 import { evaluatePageHealth } from "./opencode-browser-health.mjs";
 import { browserConfigFromEnv, browserLaunchOptions, browserRuntimeInfo, bundledBrowserInstall, createTaskContext, hydrateBrowserState } from "./opencode-browser-runtime.mjs";
 import { assertCanRotateSession, getSessionAuthRecords, rotateSession, sanitizePoolProxyError, verifyTaskSessionOwner } from "./opencode-browser-sessions.mjs";
@@ -17,7 +18,11 @@ import { inspectCaptchaCandidate, inspectCaptchaLifecycle } from "./opencode-bro
 import { CAPTCHA_TYPES, createCaptchaTask } from "./opencode-browser-2captcha.mjs";
 import { reserveBudget, settleBudget } from "./opencode-browser-budget.mjs";
 
-const TASK_CONFIG = browserConfigFromEnv();
+const SOURCE_CONFIG = browserConfigFromEnv();
+const MANAGED_ROUTING = SOURCE_CONFIG.routing === "managed" || process.env.PROMETHEUS_BROWSER_MANAGED === "1";
+const NATIVE_SESSION_ID = process.env.PROMETHEUS_BROWSER_NATIVE_SESSION_ID || null;
+const NATIVE_CAPABILITY = process.env.PROMETHEUS_BROWSER_NATIVE_CAPABILITY || null;
+let TASK_CONFIG = MANAGED_ROUTING ? taskRoleConfig(SOURCE_CONFIG, "task") : SOURCE_CONFIG;
 await enterTaskDisplay(TASK_CONFIG);
 
 const CONFIG_DIR = process.env.PROMETHEUS_CONFIG_DIR || "";
@@ -91,6 +96,17 @@ const TOOLS = [
   toolDef("browser_rotate_proxy", "Close the active browser context and rotate the configured proxy session to the next pool proxy. Clears bound auth associations by default.", { retain_associations: { type: "boolean", description: "Preserve existing saved auth associations across proxy rotation (default false)." } }),
   toolDef("browser_close", "Close the browser and reset state."),
 ];
+
+if (MANAGED_ROUTING) {
+  for (const name of ["browser_takeover", "browser_handback"]) {
+    const index = TOOLS.findIndex(tool => tool.name === name);
+    if (index >= 0) TOOLS.splice(index, 1);
+  }
+  Object.assign(TOOLS.find(tool => tool.name === "browser_navigate").inputSchema.properties, {
+    authentication: { type: "string", enum: ["auto", "anonymous"], description: "Prefer saved authentication, or explicitly browse anonymously." },
+    state: { type: "string", description: "Saved account name when more than one account matches." },
+  });
+}
 const EXPECT_SCHEMA = {
   type: "object",
   description: "Observe a fresh change. A response confirms only the response, not task success.",
@@ -140,6 +156,148 @@ let sessionLost = false;
 let takeoverLost = false;
 let recoveryRequired = false;
 const privateOutputValues = new Set();
+let managedRole = "task";
+let managedAuthentication = null;
+let managedScope = null;
+let managedBinding = null;
+let managedRestoration = null;
+let managedPendingFallback = null;
+let managedUnknownAction = false;
+const managedFallbacks = new Map();
+const managedRenewalFailures = new Map();
+const renewalKey = scope => JSON.stringify([scope.record, scope.origin, scope.proxySession, scope.proxyGeneration]);
+let managedTransition = { reason: "anonymous-task", nextAction: "continue" };
+
+function currentManagedScope(scope) {
+  try {
+  if (!scope || !candidateStateNames().includes(scope.record)) return null;
+  const loaded = loadStateForOrigin({ configDir: CONFIG_DIR, name: scope.record, origin: scope.origin });
+  if (!loaded) return null;
+    const proxyBinding = TASK_CONFIG.proxy ? getSessionAuthRecords(CONFIG_DIR, TASK_CONFIG.proxy.session, loaded) : null;
+    if (TASK_CONFIG.proxy && !proxyBinding?.authRecords.includes(loaded.name)) return null;
+  return {
+    sessionID: NATIVE_SESSION_ID, record: loaded.name, generation: loaded.generation, origin: scope.origin,
+    proxySession: TASK_CONFIG.proxy?.session ?? null, proxyGeneration: proxyBinding?.generation ?? null,
+  };
+  } catch {
+    // Storage and registry faults invalidate admission. Never infer a new
+    // account or silently continue with the previously hydrated credentials.
+    return null;
+  }
+}
+
+async function prepareManagedNavigation(args) {
+  if (!MANAGED_ROUTING) return;
+  if (args.authentication !== undefined && !["auto", "anonymous"].includes(args.authentication)) {
+    throw new Error("authentication must be auto or anonymous");
+  }
+  if (args.state !== undefined && typeof args.state !== "string") throw new Error("state must be a saved account name");
+  const origin = new URL(args.url).origin;
+  const anonymous = args.authentication === "anonymous";
+  let loaded = null;
+  if (!anonymous && CONFIG_DIR) {
+    const eligible = new Set(candidateStateNames());
+    const matches = listStates(CONFIG_DIR).filter(record => eligible.has(record.name) &&
+      record.origins.includes(origin) && (args.state === undefined || args.state === record.name));
+    if (matches.length > 1) throw new Error("multiple saved accounts match; specify state");
+    if (args.state && !matches.length) throw new Error("selected saved account does not match this origin or proxy binding");
+    if (matches.length) loaded = loadStateForOrigin({ configDir: CONFIG_DIR, name: matches[0].name, origin });
+  }
+  const proxyBinding = loaded && TASK_CONFIG.proxy ? getSessionAuthRecords(CONFIG_DIR, TASK_CONFIG.proxy.session, loaded) : null;
+  if (loaded && TASK_CONFIG.proxy && !proxyBinding?.authRecords.includes(loaded.name)) throw new Error("authentication proxy binding changed; inspect before retrying");
+  const scope = loaded ? {
+    sessionID: NATIVE_SESSION_ID, record: loaded.name, generation: loaded.generation, origin,
+    proxySession: TASK_CONFIG.proxy?.session ?? null, proxyGeneration: proxyBinding?.generation ?? null,
+  } : null;
+  const fallback = scope ? managedFallbacks.get(JSON.stringify(scope)) : null;
+  if (scope) {
+    for (const [key, grant] of managedFallbacks) {
+      if (grant.record === scope.record && (grant.generation !== scope.generation ||
+          grant.proxySession !== scope.proxySession || grant.proxyGeneration !== scope.proxyGeneration)) managedFallbacks.delete(key);
+    }
+  }
+  const selection = routeBrowser({ authentication: scope, fallback, anonymous });
+  const binding = JSON.stringify([selection.role, loaded?.name ?? null, loaded?.generation ?? null, origin, anonymous]);
+  if (managedBinding !== binding) {
+    if (managedUnknownAction) throw new Error("action outcome unknown; reconcile it before changing browser scope");
+    if (lastDenial?.retryable === false) throw new Error("access denial prohibits automatic browser transition; stop and report");
+    await closeBrowser({ preserveDenial: true });
+    TASK_CONFIG = taskRoleConfig(SOURCE_CONFIG, selection.role);
+    managedRole = selection.role;
+    managedRestoration = null;
+    managedBinding = binding;
+  }
+  managedAuthentication = loaded;
+  managedScope = scope;
+  managedPendingFallback = null;
+  managedTransition = selection;
+}
+
+async function assessManagedRestoration(page, status, args) {
+  if (!MANAGED_ROUTING || !managedAuthentication) return null;
+  const loaded = managedAuthentication;
+  if (loaded.health) {
+    const assessment = await evaluatePageHealth(page, loaded.health, {
+      httpStatus: status, approvedOrigins: loaded.origins,
+    });
+    originHealthContexts.set(managedScope.origin, loaded.health);
+    originHealthResults.set(managedScope.origin, assessment);
+    managedRestoration = classifyRestoration({ health: loaded.health, live: assessment.live, approvedOrigins: loaded.origins });
+    // Inspect the saved account location once when a task document has no
+    // account controls. Never navigate away from or mutate the task page.
+    if (managedRestoration.state === "inconclusive" && status >= 200 && status < 400 &&
+        new URL(page.url()).origin === managedScope.origin &&
+        loaded.health.checkUrl && new URL(loaded.health.checkUrl).origin === managedScope.origin &&
+        page.url() !== loaded.health.checkUrl && !managedUnknownAction) {
+      const reference = await context.newPage();
+      try {
+        const response = await reference.goto(loaded.health.checkUrl, { waitUntil: "domcontentloaded", timeout: 5000 });
+        const referenceStatus = response?.status() ?? null;
+        const classification = await navigationClassification(reference, referenceStatus, 1000);
+        if (!classification && !proxyRelay?.getLastFailure()) {
+          const checked = await evaluatePageHealth(reference, loaded.health, {
+            httpStatus: referenceStatus, approvedOrigins: loaded.origins,
+          });
+          managedRestoration = classifyRestoration({ health: loaded.health, live: checked.live, approvedOrigins: loaded.origins });
+          originHealthResults.set(managedScope.origin, checked);
+        }
+      } catch { /* Missing or denied evidence remains inconclusive; never retry. */ }
+      finally { await reference.close().catch(() => {}); }
+    }
+  } else {
+    let visible = false;
+    if (loaded.verification?.selector && new URL(page.url()).origin === managedScope.origin && status >= 200 && status < 400) {
+      visible = await page.locator(loaded.verification.selector).first().isVisible().catch(() => false);
+    }
+    if (visible) verifiedOrigins.add(managedScope.origin);
+    else verifiedOrigins.delete(managedScope.origin);
+    managedRestoration = { state: visible ? "authenticated" : "inconclusive", reason: "legacy-account-reference" };
+  }
+  const fallback = managedFallbacks.get(JSON.stringify(managedScope));
+  const previousFailure = managedRenewalFailures.get(renewalKey(managedScope));
+  managedTransition = routeBrowser({
+    authentication: managedScope, fallback, restoration: managedRestoration.state, restorationRole: managedRole,
+    renewed: previousFailure !== undefined && previousFailure !== managedScope.generation,
+  });
+  if (managedRole === "authenticated-task-fallback" && managedRestoration.state === "unauthenticated" && previousFailure === undefined) {
+    managedRenewalFailures.set(renewalKey(managedScope), managedScope.generation);
+  }
+  if (managedTransition.nextAction === "request-fallback") {
+    // This result is intercepted by the native adapter. No model input can
+    // authorize a launch. Standalone MCP clients receive a clear stop outcome.
+    if (!NATIVE_SESSION_ID || !NATIVE_CAPABILITY) {
+      managedTransition = { ...managedTransition, nextAction: "stop", reason: "native-fallback-authority-unavailable" };
+    } else {
+      managedPendingFallback = { args: { ...args }, scope: { ...managedScope } };
+      return {
+        ...text("authentication restoration failed; native fallback permission required"),
+        _meta: { prometheusRouting: { action: "request-fallback", scope: { ...managedScope } } },
+      };
+    }
+  }
+  return null;
+}
+
 function protectOutput(value) { if (typeof value === 'string' && value) privateOutputValues.add(value); }
 function protectCaptchaValue(value) {
   if (typeof value === 'string') protectOutput(value);
@@ -238,6 +396,20 @@ async function ensureContext() {
     getCaptchaProxy = null,
   } = await createTaskContext(chromium, TASK_CONFIG, undefined, { configDir: CONFIG_DIR }));
   const ownerContext = context, ownerBrowser = browser;
+  if (MANAGED_ROUTING && managedScope) {
+    const approved = managedAuthentication.origins.slice();
+    await context.route("**/*", async route => {
+      const request = route.request();
+      if (request.isNavigationRequest()) {
+        let topLevel = false;
+        try { topLevel = request.frame().parentFrame() === null; } catch {}
+        if (topLevel && !approved.includes(new URL(request.url()).origin)) {
+          return route.abort("blockedbyclient");
+        }
+      }
+      return route.fallback();
+    });
+  }
   const lost = () => {
     if (context !== ownerContext || browser !== ownerBrowser) return;
     sessionLost = true;
@@ -279,7 +451,7 @@ async function ensureActivePage() {
   return pages[activeIndex];
 }
 
-async function closeBrowser({ preserveTakeoverLoss = false } = {}) {
+async function closeBrowser({ preserveTakeoverLoss = false, preserveDenial = false } = {}) {
   bindingRevision++;
   humanControl = null;
   inspectionRequired = false;
@@ -304,7 +476,7 @@ async function closeBrowser({ preserveTakeoverLoss = false } = {}) {
   references.clear();
   frameIds.clear();
   consoleMessages.length = 0;
-  clearDenialState();
+  if (!preserveDenial) clearDenialState();
   for (const page of ownedPages) { try { await page.close(); } catch {} }
   if (toClose) { try { await toClose.close(); } catch {} }
 }
@@ -390,6 +562,17 @@ async function maybeHydrate(url) {
   if (!CONFIG_DIR) return;
   let origin;
   try { origin = new URL(url).origin; } catch { return; }
+  if (MANAGED_ROUTING) {
+    if (!managedAuthentication || !managedAuthentication.origins.includes(origin)) return null;
+    const current = currentManagedScope(managedScope);
+    if (!current || ["record", "generation", "origin", "proxySession", "proxyGeneration", "sessionID"]
+      .some(key => current[key] !== managedScope[key])) throw new Error("authentication scope changed before hydration");
+    if (hydratedOrigins.has(origin)) return { origin, ...hydratedOrigins.get(origin), health: managedAuthentication.health || null };
+    await hydrateBrowserState(context, managedAuthentication);
+    const verification = managedAuthentication.verification || { method: "user-confirmed" };
+    hydratedOrigins.set(origin, { ...verification, origins: managedAuthentication.origins });
+    return { origin, ...verification, origins: managedAuthentication.origins, health: managedAuthentication.health || null };
+  }
   if (hydratedOrigins.has(origin)) {
     return { origin, ...hydratedOrigins.get(origin), health: originHealthContexts.get(origin) || null };
   }
@@ -789,6 +972,10 @@ function denialFingerprint(pageUrl, configured, effective) {
 
 function buildDenialSuggestions(effective, origin, challenge) {
   if (challenge) return [];
+  if (MANAGED_ROUTING) return [
+    ...(origin && !hydratedOrigins.has(origin) ? ["inspect whether the requested operation requires approved authentication"] : []),
+    "inspect page and task access; HTTP errors alone do not authorize browser fallback",
+  ];
   const suggestions = [];
   if (effective.userAgent === "custom" || TASK_CONFIG.automationCompatibility === false) {
     suggestions.push("remove custom contextOptions.userAgent and keep automationCompatibility: true");
@@ -931,6 +1118,10 @@ async function navigateHistory(page, delta) {
   const status = response?.status() ?? null;
   if (status === 407 || proxyRelay?.getLastFailure()) throw classifyProxyError(new Error("proxy failure"), status);
   const classification = response ? await navigationClassification(page, status, remaining()) : "";
+  if (MANAGED_ROUTING && response && !classification) {
+    const handoff = await assessManagedRestoration(page, status, { url: page.url() });
+    if (handoff) return handoff;
+  }
   return text(`${delta < 0 ? "back" : "forward"} to ${page.url()}${classification ? ` (status ${status}${classification})` : ""}`);
 }
 
@@ -1131,6 +1322,20 @@ const HANDLERS = {
     return text({
       runtime: SERVER_INFO.name,
       version: SERVER_INFO.version,
+      ...(MANAGED_ROUTING ? {
+        role: managedRole,
+        ownership: "managed",
+        visible: false,
+        authentication: {
+          loaded: Boolean(managedAuthentication && context),
+          referenceMatch: managedRestoration?.state ?? "not_checked",
+          generation: managedAuthentication?.generation ?? null,
+          accountVerified: Boolean(origin && verifiedOrigins.has(origin)),
+        },
+        routing: { reason: managedTransition.reason, nextAction: managedTransition.nextAction },
+        fallback: { active: managedRole === "authenticated-task-fallback", sessionBound: true, authenticationBound: true },
+        ...(managedUnknownAction ? { actionOutcomeUnknown: true } : {}),
+      } : {}),
       ...(context && resolvedRuntime ? resolvedRuntime : browserRuntimeInfo(TASK_CONFIG)),
       proxy: proxyStatus,
       mode: TASK_CONFIG.executionMode || "headless",
@@ -1236,6 +1441,7 @@ const HANDLERS = {
 
     if (navigateToCheckUrl) {
       const budget = args.timeout !== undefined ? boundedWaitMs(args.timeout) : DEFAULT_TIMEOUT;
+      if (MANAGED_ROUTING) await prepareManagedNavigation({ url: health.checkUrl });
       await ensureContext();
       recoveryRequired = false;
       await maybeHydrate(health.checkUrl);
@@ -1276,6 +1482,10 @@ const HANDLERS = {
       };
     }
     originHealthResults.set(origin, assessment);
+    if (MANAGED_ROUTING && !challengeDetected) {
+      const handoff = await assessManagedRestoration(page, httpStatus, { url: page.url() });
+      if (handoff) return handoff;
+    }
     if (hydratedOrigins.has(origin)) {
       if (assessment.status === "unhealthy") verifiedOrigins.delete(origin);
     }
@@ -1297,6 +1507,7 @@ const HANDLERS = {
     if (!WAIT_UNTIL_ENUM.includes(waitUntil)) throw new Error("invalid wait_until");
     if (args.ready_selector !== undefined && (typeof args.ready_selector !== "string" || !args.ready_selector.trim())) throw new Error("ready_selector must be nonempty text");
     const budget = args.timeout !== undefined || args.ready_selector !== undefined ? boundedWaitMs(args.timeout) : DEFAULT_TIMEOUT;
+    await prepareManagedNavigation(args);
     await ensureContext();
     recoveryRequired = false;
     const hydration = await maybeHydrate(args.url);
@@ -1320,7 +1531,12 @@ const HANDLERS = {
         }
       }
     }
-    if (!classification) await verifyHydratedAccount(page, hydration);
+    if (!classification) {
+      if (MANAGED_ROUTING) {
+        const handoff = await assessManagedRestoration(page, status, args);
+        if (handoff) return handoff;
+      } else await verifyHydratedAccount(page, hydration);
+    }
     if (resolveHumanize(args.humanize)) await applyNavigationDelay(remaining());
     let authNote = "";
     if (hydration?.method === "user-confirmed") {
@@ -1328,14 +1544,15 @@ const HANDLERS = {
       if (!assessment) {
         authNote = "; user-confirmed state loaded: verify account or requested task access in this context before claiming login success";
       } else if (assessment.status === "healthy") {
-        authNote = `; session health verified (${assessment.reason})`;
+        authNote = `; session health matched authenticated reference (${assessment.reason})`;
       } else if (assessment.status === "unhealthy") {
         authNote = `; session health warning: unhealthy (${assessment.reason})`;
       } else {
         authNote = `; user-confirmed state loaded (session health inconclusive: ${assessment.reason})`;
       }
     }
-    return text(`navigated to ${page.url()} (status ${status ?? "n/a"}${classification})${authNote}`);
+    const routeNote = MANAGED_ROUTING ? `; role: ${managedRole}; ${managedTransition.reason}; next: ${managedTransition.nextAction}` : "";
+    return text(`navigated to ${page.url()} (status ${status ?? "n/a"}${classification})${authNote}${routeNote}`);
   },
   async browser_navigate_back() {
     return navigateHistory(activePage(), -1);
@@ -1357,6 +1574,10 @@ const HANDLERS = {
       throw classifyProxyError(new Error("proxy failure"), status);
     }
     const classification = await navigationClassification(page, status, remaining());
+    if (MANAGED_ROUTING && !classification) {
+      const handoff = await assessManagedRestoration(page, status, { url: page.url() });
+      if (handoff) return handoff;
+    }
     return text(`reloaded ${page.url()} (status ${status ?? "n/a"}${classification})`);
   },
   async browser_snapshot(args) {
@@ -1756,10 +1977,12 @@ const HANDLERS = {
   async browser_tab_new(args) {
     bindingRevision++;
     if (recoveryRequired) throw new Error("task session lost; request a fresh browser_navigate or close the task");
+    if (MANAGED_ROUTING && typeof args.url === "string") await prepareManagedNavigation(args);
     await ensureContext();
     const page = await context.newPage();
     registerPage(page);
     activeIndex = pages.indexOf(page);
+    if (MANAGED_ROUTING && typeof args.url === "string") return HANDLERS.browser_navigate(args);
     if (typeof args.url === "string") {
       const hydration = await maybeHydrate(args.url);
       const started = Date.now();
@@ -1820,6 +2043,12 @@ const HANDLERS = {
   },
   async browser_close() {
     await closeBrowser();
+    if (MANAGED_ROUTING) {
+      managedBinding = null;
+      managedAuthentication = null;
+      managedRestoration = null;
+      managedPendingFallback = null;
+    }
     return text("browser closed");
   },
 };
@@ -1847,10 +2076,60 @@ async function handle(message) {
   if (method === "notifications/initialized" || method === "notifications/cancelled") return;
   if (method === "tools/list") return reply(id, { tools: TOOLS });
   if (method === "ping") return reply(id, {});
+  if (method === "prometheus/release") {
+    if (!MANAGED_ROUTING || !NATIVE_CAPABILITY || params?.capability !== NATIVE_CAPABILITY) {
+      return replyError(id, "native browser ownership unavailable");
+    }
+    await closeBrowser({ preserveDenial: true });
+    managedBinding = null;
+    managedPendingFallback = null;
+    return reply(id, {});
+  }
+  if (method === "prometheus/fallback") {
+    if (!MANAGED_ROUTING || !NATIVE_CAPABILITY || params?.capability !== NATIVE_CAPABILITY || !managedPendingFallback) {
+      return replyError(id, "native fallback authority unavailable");
+    }
+    const pending = managedPendingFallback;
+    const current = currentManagedScope(pending.scope);
+    if (!fallbackScopeMatches(pending.scope, params.scope) || !fallbackScopeMatches(current, pending.scope) ||
+        managedUnknownAction || lastDenial?.retryable === false) {
+      return replyError(id, "fallback scope changed or transition blocked");
+    }
+    managedFallbacks.set(JSON.stringify(pending.scope), Object.freeze({ ...pending.scope }));
+    // Only re-open the pending navigation. Never replay a click or submission.
+    const controller = new AbortController();
+    activeRequest = { id, controller, signal: controller.signal };
+    try { return reply(id, await HANDLERS.browser_navigate(pending.args)); }
+    catch (error) { return replyError(id, `fallback navigation failed: ${classifyProxyError(error).message}; inspect browser status before continuing`); }
+    finally { if (activeRequest?.id === id) activeRequest = null; }
+  }
   if (method === "tools/call") {
     const name = params?.name;
     const args = params?.arguments || {};
     if (!TOOL_NAMES.has(name)) return replyError(id, `unknown tool: ${name}`);
+    if (MANAGED_ROUTING && managedAuthentication && ![
+      "browser_status", "browser_close", "browser_navigate", "browser_tab_new",
+    ].includes(name)) {
+      const current = currentManagedScope(managedScope);
+      // Standalone managed clients have no native identity and cannot fall back.
+      // They still invalidate authentication and proxy generations correctly.
+      const unchanged = current && current.record === managedScope.record && current.generation === managedScope.generation &&
+        current.proxySession === managedScope.proxySession && current.proxyGeneration === managedScope.proxyGeneration;
+      if (!unchanged) {
+        const revoked = managedScope;
+        await closeBrowser({ preserveDenial: true });
+        managedBinding = null;
+        managedFallbacks.delete(JSON.stringify(revoked));
+        managedAuthentication = null;
+        managedScope = null;
+        managedRestoration = null;
+        managedTransition = { reason: "authentication-generation-changed", nextAction: "navigate" };
+        return reply(id, {
+          ...text("authentication generation changed; request fresh navigation before further operations"),
+          isError: true, _meta: { prometheusRevokedScope: revoked },
+        });
+      }
+    }
     if (sessionLost) await closeBrowser({ preserveTakeoverLoss: true });
     if (takeoverLost && !["browser_status", "browser_close"].includes(name)) return replyError(id, "original human-control session lost; close the task before starting a new session");
     if (humanControl && !["browser_status", "browser_close", "browser_handback"].includes(name)) return replyError(id, "human control active; agent access is paused");
@@ -1861,12 +2140,22 @@ async function handle(message) {
     if (name !== "browser_status" && name !== "browser_close") proxyRelay?.clearLastFailure();
     try {
       const result = await HANDLERS[name](args);
+      if (MANAGED_ROUTING && NATIVE_CAPABILITY && managedScope) {
+        result._meta = { ...result._meta, prometheusScope: { ...managedScope } };
+      }
+      if (MANAGED_ROUTING && ["browser_click", "browser_fill_form", "browser_press_key", "browser_upload_image"].includes(name)) {
+        try {
+          const outcome = JSON.parse(result.content?.find(item => item.type === "text")?.text);
+          if (outcome.dispatch === "unknown" || ["unknown", "unresolved"].includes(outcome.status)) managedUnknownAction = true;
+        } catch { /* Legacy results have no structured outcome. */ }
+      }
       if (name !== "browser_status" && name !== "browser_close" && proxyRelay?.getLastFailure()) {
         throw classifyProxyError(new Error("proxy failure"));
       }
       if (inspectionRequired && name === "browser_snapshot" && !result.isError) { inspectionRequired = false; handbackPage = null; }
       reply(id, result);
     } catch (err) {
+      if (MANAGED_ROUTING && ["browser_click", "browser_fill_form", "browser_press_key", "browser_upload_image"].includes(name)) managedUnknownAction = true;
       replyError(id, `${name} failed: ${classifyProxyError(err).message}`);
     }
     finally { if (activeRequest?.id === id) activeRequest = null; }

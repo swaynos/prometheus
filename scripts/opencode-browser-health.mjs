@@ -1,6 +1,7 @@
 // Sanitized pre/post-login DOM health snapshot capture, differential signal
 // extraction, schema normalization, and fast live session health evaluation.
 // Never reads cookies, storage values, query strings, fragments, or input values.
+import { observeAuthenticationComponents, normalizeAuthenticationComponents } from "./opencode-browser-components.mjs";
 
 export const HEALTH_CONTEXT_VERSION = 1;
 const SNAPSHOT_KIND = "dom-health-snapshot-v1";
@@ -163,6 +164,7 @@ function normalizeCapturedSnapshot(raw, fallbackUrl) {
     pathname: urlInfo.pathname,
     title: redactText(raw.title, 120),
     hasAuthForm: Boolean(raw.hasAuthForm),
+    authenticationComponents: normalizeAuthenticationComponents(raw.authenticationComponents),
     headings,
     landmarks,
     controls,
@@ -185,6 +187,7 @@ function stripInternalSnapshotFields(snapshot) {
     pathname: snapshot.pathname,
     title: snapshot.title,
     hasAuthForm: snapshot.hasAuthForm,
+    authenticationComponents: snapshot.authenticationComponents,
     headings: snapshot.headings,
     landmarks: snapshot.landmarks,
     controls: snapshot.controls,
@@ -394,7 +397,11 @@ export async function captureLoginSnapshot(page, approvedOrigins = [], timeoutMs
     const timeoutPromise = new Promise((resolve) => {
       timer = setTimeout(() => resolve(null), Math.max(100, timeoutMs));
     });
-    const raw = await Promise.race([evalPromise, timeoutPromise]);
+    const observation = Promise.all([evalPromise, page.evaluate(observeAuthenticationComponents)]).then(([raw, components]) => {
+      if (!raw || raw.url !== components?.url || raw.origin !== components?.origin) return null;
+      return { ...raw, authenticationComponents: components.components };
+    });
+    const raw = await Promise.race([observation, timeoutPromise]);
     if (!raw || raw.kind !== SNAPSHOT_KIND) return null;
     if (approved.length > 0 && !approved.includes(raw.origin)) {
       return {
@@ -495,6 +502,10 @@ export function buildHealthContext({ before = null, after, origins = [] } = {}) 
     signals: {
       healthySelectors: uniqueBounded(healthyCandidates, MAX_SIGNAL_SELECTORS),
       unhealthySelectors: uniqueBounded(unhealthyCandidates, MAX_SIGNAL_SELECTORS),
+      healthyComponents: normalizeAuthenticationComponents(normAfter.authenticationComponents)
+        .filter(component => component !== "login-control" && !beforeApproved?.authenticationComponents.includes(component)),
+      unhealthyComponents: normalizeAuthenticationComponents(beforeApproved?.authenticationComponents)
+        .filter(component => component === "login-control" && !normAfter.authenticationComponents.includes(component)),
       unhealthyUrlPaths: uniqueBounded(unhealthyUrlPaths, MAX_URL_PATHS),
       externalAuthOrigins: uniqueBounded(externalAuthOrigins, MAX_URL_PATHS),
     },
@@ -520,6 +531,10 @@ export function normaliseHealthContext(health, allowedOrigins = []) {
   const afterLabels = selectorLabelMap(normAfter);
 
   const signals = {
+    healthyComponents: normalizeAuthenticationComponents(rawSignals.healthyComponents)
+      .filter(component => component !== "login-control"),
+    unhealthyComponents: normalizeAuthenticationComponents(rawSignals.unhealthyComponents)
+      .filter(component => component === "login-control"),
     healthySelectors: uniqueBounded(
       (Array.isArray(rawSignals.healthySelectors) ? rawSignals.healthySelectors : [])
         .map(sanitizeSelector).filter(selector => selector && accountIndicator(selector, afterLabels)),
@@ -589,13 +604,17 @@ export function classifyLiveHealth({ live, health, approvedOrigins = [] }) {
     };
   }
 
-  const matchedHealthy = live.matchedHealthySelectors || [];
-  const matchedUnhealthy = live.matchedUnhealthySelectors || [];
+  const matchedHealthy = [...(live.matchedHealthySelectors || []),
+    ...normalizeAuthenticationComponents(live.authenticationComponents)
+      .filter(component => signals.healthyComponents?.includes(component))];
+  const matchedUnhealthy = [...(live.matchedUnhealthySelectors || []),
+    ...normalizeAuthenticationComponents(live.authenticationComponents)
+      .filter(component => signals.unhealthyComponents?.includes(component))];
   const onUnhealthyPath = (signals.unhealthyUrlPaths || []).includes(live.pathname) && live.url !== health?.checkUrl;
   const unexpectedAuthForm = Boolean(live.hasAuthForm && !health?.after?.hasAuthForm);
   const onCheckUrl = Boolean(health?.checkUrl && live.url === health.checkUrl);
-  const expectedHealthyCount = (signals.healthySelectors || []).length;
-  const expectedUnhealthyCount = (signals.unhealthySelectors || []).length;
+  const expectedHealthyCount = (signals.healthySelectors || []).length + (signals.healthyComponents || []).length;
+  const expectedUnhealthyCount = (signals.unhealthySelectors || []).length + (signals.unhealthyComponents || []).length;
 
   if (onUnhealthyPath && (matchedUnhealthy.length > 0 || unexpectedAuthForm || matchedHealthy.length === 0)) {
     return {
@@ -617,8 +636,8 @@ export function classifyLiveHealth({ live, health, approvedOrigins = [] }) {
   }
   if (onCheckUrl && expectedHealthyCount > 0 && matchedHealthy.length === 0) {
     return {
-      status: "unhealthy",
-      reason: "on checkUrl but none of the expected post-login healthy selectors are visible",
+      status: "inconclusive",
+      reason: "on checkUrl but no distinguishing account indicators are visible; absence alone does not establish logout",
     };
   }
   if (matchedHealthy.length > 0 && matchedUnhealthy.length === 0 && !unexpectedAuthForm && !onUnhealthyPath) {
@@ -735,7 +754,11 @@ export async function evaluatePageHealth(page, health, { httpStatus = null, appr
     const timeoutPromise = new Promise((resolve) => {
       timer = setTimeout(() => resolve(null), Math.max(100, timeoutMs));
     });
-    observed = await Promise.race([evalPromise, timeoutPromise]);
+    const observation = Promise.all([evalPromise, page.evaluate(observeAuthenticationComponents)]).then(([raw, components]) => {
+      if (components?.url !== urlInfo.url || components?.origin !== urlInfo.origin) return null;
+      return { ...raw, authenticationComponents: components.components };
+    });
+    observed = await Promise.race([observation, timeoutPromise]);
   } catch {
     observed = null;
   } finally {
@@ -765,6 +788,7 @@ export async function evaluatePageHealth(page, health, { httpStatus = null, appr
     pathname: urlInfo.pathname,
     httpStatus,
     hasAuthForm: Boolean(observed.hasAuthForm),
+    authenticationComponents: normalizeAuthenticationComponents(observed.authenticationComponents),
     matchedHealthySelectors: observed.matchedHealthySelectors,
     matchedUnhealthySelectors: observed.matchedUnhealthySelectors,
   };

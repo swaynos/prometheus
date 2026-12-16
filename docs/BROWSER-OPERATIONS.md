@@ -32,7 +32,9 @@ When a proxy is configured or user-requested, never bypass it to direct routing.
 | Reference documents | `<config_dir>/prometheus-browser/docs/` |
 | Shared settings | `<config_dir>/prometheus-browser.json` |
 | Saved authentication files, mode `0600` | `<config_dir>/prometheus-sessions/` |
-| Login socket directory, mode `0700` | `<config_dir>/prometheus-logins/` |
+| Login socket and dedicated profile directories, mode `0700` | `<config_dir>/prometheus-logins/` |
+| Private terminal capture receipts, mode `0600` | `<config_dir>/prometheus-login-results/` |
+| Private per-attempt journals and retained profiles, mode `0700` directories | `<config_dir>/prometheus-login-recovery/` |
 | Proxy registry and owners, modes `0700`/`0600` | `<config_dir>/prometheus-proxy-sessions/` |
 | Default proxy list, mode `0600` | `<config_dir>/proxies.txt`, normally `~/.config/opencode/proxies.txt` |
 | Placeholder list example | `<config_dir>/prometheus-browser/proxies.txt.example` |
@@ -47,15 +49,16 @@ When a proxy is configured or user-requested, never bypass it to direct routing.
 ### Prerequisites
 
 - Node `>=22.22.2 <25`.
-- Full Chromium for login and the headless shell for headless tasks.
-- Installed Google Chrome for `channel: "chrome"`.
-- Linux `xvfb` and `xauth` for `virtual-display`.
+- Bundled full Chromium for ordinary and authenticated headless tasks.
+- Installed Google Chrome for protected human login, capture, and authorized headless fallback.
+- Native OpenCode session and permission APIs for scoped fallback.
+- Linux human login requires a graphical session. Legacy `virtual-display` is not a managed task fallback.
 
 ### Procedure
 
 1. From the repository root, run `npm ci`.
 2. For bundled Chromium, run `npx playwright install chromium` from the same directory.
-   This installs full Chromium and the headless shell.
+   This installs full Chromium and the optional legacy headless shell.
 3. Stop active browser tasks, login helpers, and affected OpenCode services.
 4. Run the installer:
 
@@ -72,7 +75,11 @@ When a proxy is configured or user-requested, never bypass it to direct routing.
 The installer stages dependencies and verifies a blank-page launch.
 The probe loads no accounts, proxy credentials, or proxy sessions.
 The installer verifies that no active login helpers or proxy owners remain.
-It registers `/browser` and preserves JSONC comments and unrelated configuration.
+It registers the separate native browser adapter and human-invoked `/browser`.
+It selects `routing: "managed"` while preserving existing launcher preferences,
+JSONC comments, unrelated plugins, and authentication records.
+The native adapter owns one private MCP worker per conversation.
+See [managed routing](BROWSER-ROUTING.md) for role selection and qualification.
 
 Installation includes the optional CAPTCHA scripts and documents, but does not initialize a paid-solve ledger.
 Solving remains disabled without CAPTCHA configuration.
@@ -385,6 +392,39 @@ Run the required operation:
 node scripts/browser-profile.mjs rollback --config-dir "$HOME/.config/opencode" --quiescent
 node scripts/browser-profile.mjs remove --config-dir "$HOME/.config/opencode" --quiescent
 ```
+
+Unchanged owned configuration restores its original bytes. If unrelated settings
+or plugins changed, removal undoes only the owned routing field, browser plugin,
+MCP entry, and command. Authentication and private runtime backups remain.
+An edit to an owned routing field or native plugin entry is drift and blocks
+overwrite until explicitly reconciled.
+
+To deliberately discard local changes in owned runtime files, use
+`install --quiescent --discard-runtime-drift`. This explicit replacement never
+overrides configuration drift or concurrent edits. Authentication, proxy state,
+and unrelated files remain untouched.
+
+`install --quiescent --clean-launcher-preferences` explicitly canonicalizes
+retired launcher preferences to bundled Chromium/headless and removes stored
+CDP options. It preserves unrelated settings and updates the original-settings
+baseline so removal does not resurrect the discarded endpoint. Normal install
+continues to preserve those preferences unless this cleanup is requested.
+
+For a completed managed update, use `restore-previous --quiescent` to restore
+the immediately preceding managed package from its checked installer checkpoint.
+It verifies the previous runtime before activation, preserves unrelated current
+configuration edits, and does not depend on retired root-level launcher files.
+It refuses checkpoints predating managed role isolation rather than activating
+a legacy CDP launcher or attaching to personal Chrome.
+Authentication, proxy records, and retained login profiles are not rolled back.
+An older package that cannot read current exact authentication-generation
+bindings is refused rather than activated with broken or weakened state handling.
+
+`rollback --quiescent` still handles interrupted transactions and original
+configuration restoration. Original rollback refuses a legacy registration whose
+launcher has been removed. Explicit `remove` does not resurrect that broken
+legacy entry. Keep the current installer recovery checkpoint until its
+replacement has been verified; obsolete historical checkpoints can be removed.
 
 ### Drift or interrupted installation
 

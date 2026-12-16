@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 export const packageRoot = path.resolve(import.meta.dirname, '../..');
 const exec = promisify(execFile);
 
-export async function isolated(t, { handler, packed = false, projectSkills = {} } = {}) {
+export async function isolated(t, { handler, packed = false, projectSkills = {}, environment = {} } = {}) {
   const base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'prometheus-native-'));
   const root = fs.mkdirSync(path.join(base, 'project'), { recursive: true });
   const home = fs.mkdirSync(path.join(base, 'home'), { recursive: true });
@@ -85,6 +85,7 @@ export default {id:'prometheus-fixture-provider',async setup(ctx){const p=Provid
     XDG_CONFIG_HOME: path.join(home, 'config-root'), XDG_DATA_HOME: path.join(home, 'data'),
     XDG_STATE_HOME: path.join(home, 'state'), XDG_CACHE_HOME: path.join(home, 'cache'),
     OPENCODE_DB: path.join(home, 'native.sqlite'), OPENCODE_SERVER_PASSWORD: 'prometheus-isolated-test-only' });
+  Object.assign(env, environment);
   server = spawn('opencode', ['serve', '--hostname', '127.0.0.1', '--port', '0'], { cwd: root, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   closed = new Promise(resolve => server.once('close', resolve));
   const url = await new Promise((resolve, reject) => {
@@ -115,7 +116,7 @@ export default {id:'prometheus-fixture-provider',async setup(ctx){const p=Provid
     await request(`/api/experimental/session/${sessionID}/wait`, {});
     assert.deepEqual(errors, [], 'The local fixture provider failed.');
   };
-  return { base, root, home, config, calls, request, create, wait, runtime };
+  return { base, root, home, config, calls, request, create, wait, runtime, url, env };
 }
 
 export function tool(input, name, args) {

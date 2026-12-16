@@ -10,10 +10,12 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse, modify, applyEdits } from 'jsonc-parser';
 import { profile } from '../../scripts/browser-profile.mjs';
+import { createSession, bindAuthRecord } from '../../scripts/opencode-browser-sessions.mjs';
+import { saveState } from '../../scripts/opencode-browser-state.mjs';
 
 const repo = path.resolve(import.meta.dirname, '../..');
 const moduleURL = pathToFileURL(path.join(repo, 'scripts/browser-profile.mjs')).href;
-const runtimeNames = ['state', 'health', 'runtime', 'service', 'login', 'humanize', 'sessions', 'proxy-list', '2captcha', 'captcha-types', 'captcha-page', 'challenge', 'budget'].map(x => `opencode-browser-${x}.mjs`).concat('opencode-playwright-mcp.mjs', 'browser-profiles.mjs', 'browser-sessions.mjs', 'browser-budget.mjs');
+const runtimeNames = ['state', 'health', 'components', 'routing', 'scope', 'authority', 'native', 'worker', 'runtime', 'service', 'login', 'login-profile', 'login-recovery', 'humanize', 'sessions', 'proxy-list', '2captcha', 'captcha-types', 'captcha-page', 'challenge', 'budget'].map(x => `opencode-browser-${x}.mjs`).concat('opencode-playwright-mcp.mjs', 'browser-profiles.mjs', 'browser-sessions.mjs', 'browser-budget.mjs');
 const oldName = 'cuddly-winner-browser';
 const newName = 'prometheus-browser';
 function fixture(t) {
@@ -37,11 +39,12 @@ function edit(file, keys, value) {
 function legacy(f, extras = {}) {
   const entry = { type: 'local', command: ['node', path.join(f.root, 'opencode-playwright-mcp.mjs')], environment: { CUDDLY_WINNER_CONFIG_DIR: f.root }, enabled: true, ...extras };
   write(f.config, { mcp: { servers: { [oldName]: entry, unrelated: { type: 'remote', url: 'https://example.com/mcp' } } } });
+  write(path.join(f.root, 'opencode-playwright-mcp.mjs'), '// Existing legacy launcher fixture.\n');
   return entry;
 }
 function newerSource(f) {
   const sourceRoot = path.join(f.directory, 'source');
-  for (const relative of [...runtimeNames.map(x => `scripts/${x}`), 'rules/resource-selection.md', 'docs/RESOURCE-SELECTION.md', 'docs/BROWSER-OPERATIONS.md', 'docs/BROWSER-2CAPTCHA.md', 'docs/BROWSER-SHOPPING-WORKFLOW.md', '.env.example', 'proxies.txt.example', 'package.json', 'package-lock.json']) {
+  for (const relative of [...runtimeNames.map(x => `scripts/${x}`), 'rules/resource-selection.md', 'docs/RESOURCE-SELECTION.md', 'docs/BROWSER-ROUTING.md', 'docs/BROWSER-OPERATIONS.md', 'docs/BROWSER-2CAPTCHA.md', 'docs/BROWSER-SHOPPING-WORKFLOW.md', '.env.example', 'proxies.txt.example', 'package.json', 'package-lock.json']) {
     write(path.join(sourceRoot, relative), fs.readFileSync(path.join(repo, relative), 'utf8'));
   }
   fs.appendFileSync(path.join(sourceRoot, 'scripts/opencode-browser-service.mjs'), '\n// New source revision.\n');
@@ -57,6 +60,12 @@ test('fresh install owns only its runtime, V2 registration, rule, and human-invo
   assert.deepEqual(value.mcp.servers[newName].command, [process.execPath, path.join(f.runtime, 'opencode-playwright-mcp.mjs')]);
   assert.equal(value.mcp.servers[newName].codemode, false);
   assert.equal(value.mcp.servers[newName].environment.PROMETHEUS_CONFIG_DIR, f.root);
+  assert.equal(value.mcp.servers[newName].environment.PROMETHEUS_BROWSER_MANAGED, '1');
+  assert.deepEqual(value.plugins, [{ package: f.runtime, options: {
+    configDir: f.root, nodeExecutable: process.execPath, environment: value.mcp.servers[newName].environment,
+  } }]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.runtime, 'package.json'))).exports, './opencode-browser-native.mjs');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'prometheus-browser.json'))).routing, 'managed');
   assert.equal(value.commands.browser.agent, 'build');
   assert.equal(value.commands.browser.subagent, false);
   assert.match(value.commands.browser.template, /separate native conversation/);
@@ -125,7 +134,7 @@ test('legacy cutover preserves JSONC, options, permissions, policies, source sta
   assert.equal(fs.statSync(path.dirname(copied)).mode & 0o777, 0o700);
   assert.doesNotMatch(JSON.stringify(f.run('status')), /not-real-authentication/);
   write(copied, { refreshed: 'preserve-new-login' });
-  write(path.join(f.root, 'prometheus-browser.json'), { channel: 'chromium' });
+  write(path.join(f.root, 'prometheus-browser.json'), { channel: 'chromium', routing: 'managed' });
   assert.deepEqual(f.run('status').drift, []);
   f.run('rollback');
   assert.equal(fs.readFileSync(f.config, 'utf8'), original);
@@ -165,6 +174,157 @@ test('updating a fresh installation retains the absent original configuration ba
   f.run('install', { sourceRoot: newerSource(f) });
   f.run('rollback');
   assert.equal(fs.existsSync(path.join(f.root, 'opencode.json')), false);
+});
+
+test('managed migration preserves original Chrome preferences and unrelated plugins through rollback', t => {
+  const f = fixture(t);
+  const originalConfig = '{"plugins":["keep-user-plugin"],"model":"keep/model"}\n';
+  const originalSettings = '{"channel":"chrome","executionMode":"external-cdp","cdpOptions":{"endpoint":"http://127.0.0.1:1"},"humanize":true}\n';
+  write(f.config, originalConfig);
+  const settingsFile = path.join(f.root, 'prometheus-browser.json');
+  write(settingsFile, originalSettings);
+  f.run('install');
+  const installed = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+  assert.equal(installed.routing, 'managed');
+  assert.equal(installed.channel, 'chrome');
+  assert.equal(installed.cdpOptions.endpoint, 'http://127.0.0.1:1');
+  assert.equal(f.value().plugins[0], 'keep-user-plugin');
+  f.run('rollback');
+  assert.equal(fs.readFileSync(f.config, 'utf8'), originalConfig);
+  assert.equal(fs.readFileSync(settingsFile, 'utf8'), originalSettings);
+});
+
+test('explicit launcher cleanup removes retired CDP preferences without changing unrelated settings or resurrecting them on removal', t => {
+  const f = fixture(t);
+  const file = path.join(f.root, 'prometheus-browser.json');
+  write(file, { channel: 'chrome', executionMode: 'external-cdp', cdpOptions: { endpoint: 'http://127.0.0.1:1' }, humanize: true });
+  f.run('install');
+  f.run('install', { cleanLauncherPreferences: true });
+  const selected = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(selected.channel, 'chromium');
+  assert.equal(selected.executionMode, 'headless');
+  assert.equal(selected.cdpOptions, undefined);
+  assert.equal(selected.humanize, true);
+  assert.deepEqual(f.run('status').drift, []);
+  f.run('remove');
+  const original = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(original.cdpOptions, undefined);
+  assert.equal(original.routing, undefined);
+  assert.equal(original.humanize, true);
+});
+
+test('settings edits made before an update survive later removal', t => {
+  const f = fixture(t);
+  const file = path.join(f.root, 'prometheus-browser.json');
+  write(file, { channel: 'chromium', humanize: false });
+  f.run('install');
+  edit(file, ['humanize'], true);
+  f.run('install', { sourceRoot: newerSource(f) });
+  f.run('remove');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).humanize, true);
+});
+
+test('removal undoes only owned routing and plugin fields after unrelated edits', t => {
+  const f = fixture(t);
+  write(f.config, { plugins: ['keep-user-plugin'] });
+  const settingsFile = path.join(f.root, 'prometheus-browser.json');
+  write(settingsFile, { channel: 'chromium', humanize: false });
+  f.run('install');
+  edit(settingsFile, ['humanize'], true);
+  edit(f.config, ['plugins', 2], 'new-user-plugin');
+  assert.deepEqual(f.run('status').drift, []);
+  f.run('remove');
+  assert.deepEqual(f.value().plugins, ['keep-user-plugin', 'new-user-plugin']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile, 'utf8')), { channel: 'chromium', humanize: true });
+});
+
+test('editing the owned routing field is detected without overwriting user changes', t => {
+  const f = fixture(t);
+  f.run('install');
+  const settingsFile = path.join(f.root, 'prometheus-browser.json');
+  edit(settingsFile, ['routing'], 'legacy');
+  const before = fs.readFileSync(settingsFile);
+  assert.deepEqual(f.run('status').drift, [settingsFile]);
+  assert.throws(() => f.run('install'), /drift/);
+  assert.throws(() => f.run('remove'), /drift/);
+  assert.deepEqual(fs.readFileSync(settingsFile), before);
+});
+
+test('explicit runtime drift replacement never overrides configuration drift or concurrent edits', t => {
+  const f = fixture(t);
+  write(f.config, {});
+  f.run('install');
+  const file = path.join(f.runtime, 'opencode-browser-runtime.mjs');
+  fs.appendFileSync(file, '\n// local override\n');
+  assert.throws(() => f.run('install'), /drift/);
+  f.run('install', { discardRuntimeDrift: true });
+  assert.deepEqual(f.run('status').drift, []);
+  assert.equal(fs.readFileSync(file, 'utf8').includes('// local override'), false);
+  edit(f.config, ['commands', 'browser', 'template'], 'user command');
+  assert.throws(() => f.run('install', { discardRuntimeDrift: true }), /drift/);
+
+  const concurrent = fixture(t);
+  concurrent.run('install');
+  const other = path.join(concurrent.runtime, 'opencode-browser-runtime.mjs');
+  fs.appendFileSync(other, '\n// first override\n');
+  assert.throws(() => concurrent.run('install', { discardRuntimeDrift: true, verify: () => {
+    fs.appendFileSync(other, '\n// newer edit\n');
+  } }), /Concurrent/);
+  assert.match(fs.readFileSync(other, 'utf8'), /newer edit/);
+});
+
+test('previous managed runtime recovery survives retired launcher cleanup and preserves unrelated edits and retained profiles', t => {
+  const f = fixture(t);
+  legacy(f);
+  f.run('install', { migrate: true });
+  const original = fs.readFileSync(path.join(f.runtime, 'opencode-browser-service.mjs'));
+  const sourceRoot = newerSource(f);
+  f.run('install', { sourceRoot });
+  edit(f.config, ['model'], 'keep/new-model');
+  fs.unlinkSync(path.join(f.root, 'opencode-playwright-mcp.mjs'));
+  const recovery = path.join(f.root, 'prometheus-login-recovery', 'retained-fixture');
+  write(path.join(recovery, 'private-marker'), 'keep');
+  const result = f.run('restore-previous');
+  assert.equal(result.restoredPrevious, true);
+  assert.equal(fs.readFileSync(path.join(f.runtime, 'opencode-browser-service.mjs')).equals(original), true);
+  assert.equal(f.value().model, 'keep/new-model');
+  assert.equal(fs.readFileSync(path.join(recovery, 'private-marker'), 'utf8'), 'keep');
+  assert.deepEqual(f.run('status').drift, []);
+  assert.equal(f.run('status').pending, false);
+  f.run('remove');
+  assert.equal(f.value().model, 'keep/new-model');
+});
+
+test('removal does not resurrect a cleaned-up legacy launcher and original rollback refuses a broken registration', t => {
+  const f = fixture(t);
+  legacy(f);
+  f.run('install', { migrate: true });
+  fs.unlinkSync(path.join(f.root, 'opencode-playwright-mcp.mjs'));
+  assert.throws(() => f.run('rollback'), /launcher was removed/);
+  assert.equal(f.run('status').configured, true);
+  f.run('remove');
+  assert.equal(f.value().mcp.servers[oldName], undefined);
+  assert.equal(f.value().mcp.servers[newName], undefined);
+  assert.equal(f.value().mcp.servers.unrelated.url, 'https://example.com/mcp');
+});
+
+test('previous runtime recovery refuses an incompatible authentication binding reader without changing private state', async t => {
+  const f = fixture(t);
+  const older = newerSource(f);
+  const module = path.join(older, 'scripts/opencode-browser-sessions.mjs');
+  fs.writeFileSync(module, fs.readFileSync(module, 'utf8').replace('export const AUTH_GENERATION_BINDINGS_VERSION = 1;', ''));
+  f.run('install', { sourceRoot: older });
+  f.run('install');
+  const config = { channel: 'chromium', proxy: { session: 'fixture', strategy: 'round-robin',
+    pool: [{ id: 'fixture', server: 'http://127.0.0.1:9' }] } };
+  await createSession(f.root, config);
+  saveState({ configDir: f.root, name: 'site', origins: ['https://fixture.example'], storageState: { cookies: [], origins: [] } });
+  await bindAuthRecord(f.root, 'fixture', 'site');
+  const registry = path.join(f.root, 'prometheus-proxy-sessions', 'registry.json');
+  const previous = fs.readFileSync(registry);
+  assert.throws(() => f.run('restore-previous'), /cannot read current authentication-generation bindings/);
+  assert.equal(fs.readFileSync(registry).equals(previous), true);
+  assert.deepEqual(f.run('status').drift, []);
 });
 
 test('migration preserves effective V2 Code Mode and disabled preferences without widening permissions', t => {
@@ -384,7 +544,7 @@ test('installed runtime starts with isolated dependencies and reuses migrated st
     storageState: { cookies: [], origins: [{ origin, localStorage: [{ name: 'fixture', value: 'approved' }] }] }, verification: { selector: '#account' } });
   // Exercise the actual npm preparation and real blank-page readiness launch, not the test hooks.
   profile('install', { root: f.root, quiescent: true, migrate: true });
-  write(path.join(f.root, 'prometheus-browser.json'), { channel: process.env.PROMETHEUS_TEST_BROWSER_CHANNEL || 'default', executionMode: 'headless',
+  write(path.join(f.root, 'prometheus-browser.json'), { channel: process.env.PROMETHEUS_TEST_BROWSER_CHANNEL || 'default', executionMode: 'headless', routing: 'managed',
     launchOptions: { slowMo: 0 }, contextOptions: { viewport: { width: 1440, height: 900 }, locale: 'en-GB' } });
   assert.equal(profile('install', { root: f.root, quiescent: true }).unchanged, true);
   const entry = f.value().mcp.servers[newName];

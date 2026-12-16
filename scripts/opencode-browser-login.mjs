@@ -8,11 +8,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fork } from "node:child_process";
 import net from "node:net";
+import { randomUUID } from "node:crypto";
+import { startProtectedLogin, installedChromeExecutable } from "./opencode-browser-login-profile.mjs";
+import { taskRoleConfig, classifyRestoration } from "./opencode-browser-routing.mjs";
+import { writeLoginAttempt, listLoginAttempts, readLoginAttempt, publicLoginAttempt, discardLoginAttempt } from "./opencode-browser-login-recovery.mjs";
 import {
   assertValidName,
   assertSafeSessionsDir,
   hostMatchesCookieDomain,
   saveState,
+  stageState,
   statMetadata,
   readHealthContext,
   listStates,
@@ -21,6 +26,8 @@ import {
 import {
   captureLoginSnapshot,
   buildHealthContext,
+  evaluatePageHealth,
+  sanitizeHealthUrl,
 } from "./opencode-browser-health.mjs";
 import {
   browserLaunchOptions,
@@ -37,14 +44,17 @@ import {
 } from "./opencode-browser-runtime.mjs";
 import {
   bindAuthRecord,
+  publishBoundAuthRecord,
   BrowserSessionError,
   issueLoginHandoff,
   joinLoginHelper,
   sanitizePoolProxyError,
   verifySessionGeneration,
+  getSessionAuthRecords,
 } from "./opencode-browser-sessions.mjs";
 
 const OPERATION_TIMEOUT_MS = 30_000;
+const AUTHENTICATION_READINESS_MS = 5_000;
 
 class LoginError extends Error {}
 
@@ -212,6 +222,13 @@ export async function loginCommand(configDir, name, action) {
     });
     socket.once("error", error => {
       if (["ENOENT", "ECONNREFUSED"].includes(error.code) && action === "pending") resolve({ status: "not-running", name });
+      else if (["ENOENT", "ECONNREFUSED"].includes(error.code) && ["complete", "cancel"].includes(action)) {
+        try {
+          const result = readProtectedResult(configDir, name);
+          if (result && ["saved", "not-captured", "cancelled", "capture-failed"].includes(result.status)) resolve(result);
+          else reject(new LoginError("no pending login; inspect saved state before starting another login"));
+        } catch { reject(new LoginError("login completion receipt unavailable; inspect saved state before retrying")); }
+      }
       else reject(new LoginError(["ENOENT", "ECONNREFUSED"].includes(error.code) ? "no pending login; start a new login window" : "login worker unavailable; inspect pending status before retrying"));
     });
     socket.once("end", () => {
@@ -223,7 +240,68 @@ export async function loginCommand(configDir, name, action) {
   });
 }
 
+function protectedResultPath(configDir, name, create = false) {
+  assertValidName(name);
+  const directory = path.join(path.resolve(configDir), "prometheus-login-results");
+  if (create) fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const info = fs.lstatSync(directory, { throwIfNoEntry: false });
+  if (!info) return null;
+  if (!info.isDirectory() || info.isSymbolicLink() || (info.mode & 0o077) ||
+      (process.getuid && info.uid !== process.getuid())) throw new LoginError("unsafe login result directory");
+  const file = path.join(directory, `${name}.json`);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || (stat.mode & 0o077) ||
+      (process.getuid && stat.uid !== process.getuid()))) {
+    throw new LoginError("unsafe login completion receipt");
+  }
+  return file;
+}
+
+function readProtectedResult(configDir, name) {
+  const file = protectedResultPath(configDir, name);
+  if (!file || !fs.existsSync(file)) return null;
+  const result = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (result.version !== 1 || result.name !== name || typeof result.attempt !== "string" ||
+      !/^[a-f0-9-]{36}$/.test(result.attempt) ||
+      !["opening", "capturing", "saved", "not-captured", "cancelled", "capture-failed"].includes(result.status)) {
+    throw new LoginError("invalid login completion receipt");
+  }
+  return {
+    version: 1, name, status: result.status, attempt: result.attempt,
+    ...(["restoration_pending", "not_captured", "saved_unverified"].includes(result.authentication) ? { authentication: result.authentication } : {}),
+    ...(typeof result.statePublished === "boolean" ? { statePublished: result.statePublished } : {}),
+    ...(typeof result.cleanupComplete === "boolean" ? { cleanupComplete: result.cleanupComplete } : {}),
+    ...(typeof result.captureConsumed === "boolean" ? { captureConsumed: result.captureConsumed } : {}),
+    ...(typeof result.profileRetained === "boolean" ? { profileRetained: result.profileRetained } : {}),
+    ...(result.failure && ["reference-launch", "reference-context", "reference-navigation", "reference-snapshot",
+      "capture", "capture-launch", "capture-context", "capture-navigation", "capture-readiness", "state-extraction",
+      "publication", "proxy-binding", "receipt", "cleanup"].includes(result.failure.phase) &&
+      ["interrupted", "timeout", "http_denied", "launch_failed", "operation_failed"].includes(result.failure.code)
+      ? { failure: { phase: result.failure.phase, code: result.failure.code,
+        ...(Number.isInteger(result.failure.httpStatus) && result.failure.httpStatus >= 400 && result.failure.httpStatus <= 599
+          ? { httpStatus: result.failure.httpStatus } : {}) } } : {}),
+  };
+}
+
+function writeProtectedResult(configDir, name, result) {
+  const file = protectedResultPath(configDir, name, true);
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify({ version: 1, ...result, name }), { mode: 0o600, flag: "wx" });
+    fs.renameSync(temporary, file);
+  } finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
+}
+
 export async function startLogin(opts, dependencies = {}) {
+  if (opts.recoveryAttempt) {
+    const source = readLoginAttempt(opts.configDir, opts.recoveryAttempt);
+    const currentGeneration = statMetadata(opts.configDir, opts.name)?.generation ?? null;
+    const expected = source.statePublished ? source.stagedGeneration : source.expectedGeneration;
+    if (opts.captureAuthorized !== true || source.name !== opts.name || source.ownership !== "retained" ||
+        source.cleanupComplete !== true || currentGeneration !== expected) {
+      throw new LoginError("recovery requires fresh explicit authorization and unchanged authentication ownership");
+    }
+  }
   let workerOpts = opts;
   if (opts.browser?.proxy) {
     if (!opts.session || opts.session !== opts.browser.proxy.session) {
@@ -246,6 +324,13 @@ export async function startLogin(opts, dependencies = {}) {
   const existing = fs.lstatSync(socketPath, { throwIfNoEntry: false });
   if ((await loginCommand(opts.configDir, opts.name, "pending")).status !== "not-running") {
     throw new LoginError("login window already open; ask the user to finish, then complete it");
+  }
+  if (opts.browser.routing === "managed" || process.env.PROMETHEUS_BROWSER_MANAGED === "1") {
+    const previous = readProtectedResult(opts.configDir, opts.name);
+    if (previous && (["opening", "capturing"].includes(previous.status) || previous.cleanupComplete !== true)) {
+      throw new LoginError("previous login ownership is unresolved; inspect the dedicated window and private receipt before starting again");
+    }
+    writeProtectedResult(opts.configDir, opts.name, { status: "opening", attempt: randomUUID() });
   }
   if (existing && fs.lstatSync(socketPath, { throwIfNoEntry: false })?.ino === existing.ino) fs.unlinkSync(socketPath);
   const child = (dependencies.fork || fork)(fileURLToPath(import.meta.url), ["worker"], {
@@ -307,7 +392,332 @@ export function loginBrowserConfig(config) {
   return selected;
 }
 
+async function inspectReadyAuthentication(page, before, origins, deadline, httpStatus) {
+  const until = Math.min(deadline, Date.now() + AUTHENTICATION_READINESS_MS);
+  let last;
+  for (let sample = 0; sample < 64; sample++) {
+    const timeout = Math.max(100, until - Date.now());
+    const after = await captureLoginSnapshot(page, origins, timeout);
+    const health = buildHealthContext({ before, after, origins });
+    const assessment = await evaluatePageHealth(page, health, {
+      httpStatus, approvedOrigins: origins, timeoutMs: timeout,
+    });
+    last = { health, restoration: classifyRestoration({ health, live: assessment.live, approvedOrigins: origins }) };
+    if (last.restoration.state === "authenticated" || Date.now() >= until) return last;
+    // Observe application changes rather than sleeping or interacting. The
+    // deadline also triggers one final sample if a change raced registration.
+    await page.evaluate(ms => new Promise(resolve => {
+      let timer;
+      const finish = () => { observer.disconnect(); clearTimeout(timer); resolve(); };
+      const observer = new MutationObserver(finish);
+      observer.observe(document.documentElement, { subtree: true, attributes: true, childList: true });
+      timer = setTimeout(finish, ms);
+    }), Math.max(1, until - Date.now()));
+  }
+  return last;
+}
+
+export async function serveProtectedLogin(opts, dependencies = {}) {
+  let profile, helperLease, proxyRelay, busy = false, ready = false, closed = false, stopped = false;
+  let captureController = null;
+  let capturePromise = null;
+  let cleanupPromise = null;
+  let captureConsumed = false, profileRetained = false, journalReady = false;
+  const attempt = readProtectedResult(opts.configDir, opts.name)?.attempt ?? randomUUID();
+  const expectedGeneration = statMetadata(opts.configDir, opts.name)?.generation ?? null;
+  const referenceConfig = taskRoleConfig(opts.browser, "task");
+  const server = net.createServer();
+  const verifyProxy = () => {
+    if (helperLease) (dependencies.verifySessionGeneration || verifySessionGeneration)(opts.configDir, opts.browser, helperLease.generation);
+    const failure = proxyRelay?.getLastFailure();
+    if (failure) throw new LoginError("login proxy failed; do not retry or fall back to direct routing");
+  };
+  const cleanup = ({ discard = false } = {}) => cleanupPromise ||= (async () => {
+    closed = true;
+    captureController?.abort();
+    server.close();
+    let browserReleased = false;
+    try {
+      await profile?.cancel();
+      await capturePromise?.catch(() => {});
+      if (profile?.status().phase === "capturing") throw new LoginError("capture browser ownership is unresolved");
+      browserReleased = true;
+      if (profile) {
+        if (discard) {
+          profile.dispose();
+          writeLoginAttempt(opts.configDir, attempt, { ownership: "discarded" });
+        } else {
+          profile.retain(attempt);
+          profileRetained = true;
+        }
+      }
+    } finally {
+      try {
+        // Do not make the route available for rotation or another helper while
+        // an uncertain browser can still own it. Relay failure is unresolved too.
+        if (browserReleased) {
+          await proxyRelay?.close();
+          helperLease?.release();
+        }
+      } finally {
+        process.removeListener("SIGINT", interrupt);
+        process.removeListener("SIGTERM", interrupt);
+        process.removeListener("disconnect", disconnected);
+      }
+    }
+    if (journalReady) writeLoginAttempt(opts.configDir, attempt, { cleanupComplete: true });
+  })();
+  const interrupt = () => {
+    stopped = true;
+    captureController?.abort();
+    if (ready && !busy) {
+      const result = { status: "capture-failed", name: opts.name, attempt, authentication: "not_captured",
+        statePublished: false, captureConsumed, profileRetained: false, cleanupComplete: false,
+        failure: { phase: "cleanup", code: "interrupted" } };
+      try {
+        writeProtectedResult(opts.configDir, opts.name, result);
+        writeLoginAttempt(opts.configDir, attempt, { status: result.status, failure: result.failure });
+      } catch { /* Preserve unresolved ownership if the journal is unavailable. */ }
+      void cleanup().then(() => {
+        result.cleanupComplete = true;
+        result.profileRetained = profileRetained;
+        writeProtectedResult(opts.configDir, opts.name, result);
+      }).catch(() => {});
+    }
+  };
+  const disconnected = () => { if (!ready) interrupt(); };
+  process.once("SIGINT", interrupt);
+  process.once("SIGTERM", interrupt);
+  process.once("disconnect", disconnected);
+  try {
+    writeLoginAttempt(opts.configDir, attempt, {
+      name: opts.name, origins: opts.origins, expectedGeneration, ownership: "active",
+      captureConsumed: false, cleanupComplete: false, status: "opening", workerPID: process.pid,
+      checkUrl: sanitizeHealthUrl(opts.url)?.url,
+      ...(opts.recoveryAttempt ? { recoveredFrom: opts.recoveryAttempt } : {}),
+    });
+    journalReady = true;
+    const { chromium } = dependencies.chromium ? dependencies : await import("playwright");
+    const executable = (dependencies.installedChromeExecutable || installedChromeExecutable)();
+    assertBundledBrowserInstalled(chromium, referenceConfig, "task");
+    if (opts.browser.proxy) {
+      if (!opts.session || !opts.handoffId) throw new LoginError("proxied login requires session and handoff capability");
+      helperLease = await (dependencies.joinLoginHelper || joinLoginHelper)(opts.configDir, opts.browser, {
+        session: opts.session, handoffId: opts.handoffId,
+      });
+      proxyRelay = await (dependencies.createLocalProxyRelay || createLocalProxyRelay)({
+        server: helperLease.server, credentials: helperLease.credentials,
+      });
+      verifyProxy();
+    }
+    if (opts.recoveryAttempt) {
+      const source = readLoginAttempt(opts.configDir, opts.recoveryAttempt);
+      if (opts.captureAuthorized !== true || source.proxySession !== (opts.session ?? null) ||
+          source.proxyGeneration !== (helperLease?.generation ?? null) ||
+          expectedGeneration !== (source.statePublished ? source.stagedGeneration : source.expectedGeneration)) {
+        throw new LoginError("recovery proxy binding changed; no profile was reopened");
+      }
+    }
+    writeLoginAttempt(opts.configDir, attempt, {
+      proxySession: opts.session ?? null, proxyGeneration: helperLease?.generation ?? null,
+    });
+    const socketPath = loginSocket(opts.configDir, opts.name);
+    await new Promise((resolve, reject) => { server.once("error", reject); server.listen(socketPath, resolve); });
+    fs.chmodSync(socketPath, 0o600);
+    server.on("connection", socket => {
+      let data = "";
+      socket.setTimeout(OPERATION_TIMEOUT_MS + 5000, () => socket.destroy());
+      socket.on("error", () => {});
+      socket.on("data", async chunk => {
+        data += chunk;
+        if (data.length > 1024) { socket.destroy(); return; }
+        if (!data.includes("\n")) return;
+        socket.removeAllListeners("data");
+        let action;
+        try { ({ action } = JSON.parse(data)); } catch { socket.end(JSON.stringify({ error: "invalid login command" })); return; }
+        if (action === "pending") {
+          socket.end(JSON.stringify({ status: busy ? "completing" : ready ? profile.status().phase : "opening", name: opts.name }));
+          return;
+        }
+        if (!ready || busy || closed) { socket.end(JSON.stringify({ error: "login worker is not ready or is busy" })); return; }
+        if (!["complete", "cancel"].includes(action)) { socket.end(JSON.stringify({ error: "unknown login command" })); return; }
+        busy = true;
+        if (action === "complete" && profile.status().phase === "awaiting-human") {
+          try {
+            if (!await profile.confirmClosed?.({ userConfirmed: true })) {
+              busy = false;
+              socket.end(JSON.stringify({ error: "could not confirm closure; close the dedicated login window if still open, or inspect ownership; no capture started" }));
+              return;
+            }
+          } catch {
+            busy = false;
+            socket.end(JSON.stringify({ error: "dedicated browser closure is unresolved; inspect before retrying" }));
+            return;
+          }
+        }
+        let timer;
+        let published = false;
+        let phase = "reference-launch", observedStatus = null;
+        try {
+          let captured = null;
+          let verdict = "cancelled";
+          if (stopped || closed) throw new LoginError("protected login was interrupted before capture");
+          if (action === "complete") {
+            verifyProxy();
+            captureController = new AbortController();
+            const deadline = Date.now() + OPERATION_TIMEOUT_MS;
+            const remaining = () => Math.max(1, deadline - Date.now());
+            timer = setTimeout(() => captureController.abort(), OPERATION_TIMEOUT_MS);
+            // The logged-out reference comes from another profile, only after
+            // the human window closes. Never instrument the human login window.
+            const referenceBrowser = await chromium.launch({
+              ...browserLaunchOptions(referenceConfig, true),
+              timeout: remaining(),
+              ...(proxyRelay ? { proxy: { server: proxyRelay.url } } : {}),
+            });
+            phase = "reference-context";
+            let beforeSnapshot;
+            const abortReference = () => { void referenceBrowser.close().catch(() => {}); };
+            captureController.signal.addEventListener("abort", abortReference, { once: true });
+            try {
+              if (captureController.signal.aborted) throw new LoginError("login capture deadline expired");
+              const referenceContext = await referenceBrowser.newContext(browserContextOptions(referenceConfig));
+              const referencePage = await referenceContext.newPage();
+              phase = "reference-navigation";
+              const response = await referencePage.goto(opts.url, { waitUntil: "domcontentloaded", timeout: remaining() });
+              observedStatus = response?.status() ?? null;
+              verifyProxy();
+              if (response?.status() >= 400) throw new LoginError("logged-out reference unavailable; no capture was attempted");
+              phase = "reference-snapshot";
+              beforeSnapshot = await captureLoginSnapshot(referencePage, opts.origins);
+            } finally {
+              captureController.signal.removeEventListener("abort", abortReference);
+              await referenceBrowser.close();
+            }
+            if (captureController.signal.aborted) throw new LoginError("login capture deadline expired");
+            phase = "capture-launch";
+            observedStatus = null;
+            // Durable intent precedes dispatch. A crash between this journal
+            // write and launch is conservatively consumed, never replayed.
+            writeLoginAttempt(opts.configDir, attempt, { captureConsumed: true, status: "capturing" });
+            captureConsumed = true;
+            writeProtectedResult(opts.configDir, opts.name, {
+              status: "capturing", name: opts.name, attempt, captureConsumed, cleanupComplete: false,
+            });
+            capturePromise = profile.capture({
+              userConfirmed: true, chromium, signal: captureController.signal, timeoutMs: remaining(),
+              inspect: async captureContext => {
+                phase = "capture-context";
+                const page = captureContext.pages()[0] || await captureContext.newPage();
+                phase = "capture-navigation";
+                const response = await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: remaining() });
+                observedStatus = response?.status() ?? null;
+                verifyProxy();
+                if (!response || response.status() >= 400) throw new LoginError("capture navigation unavailable");
+                if (!opts.origins.includes(new URL(page.url()).origin)) {
+                  return { authenticated: false };
+                }
+                phase = "capture-readiness";
+                const { health, restoration } = await inspectReadyAuthentication(page, beforeSnapshot, opts.origins, deadline - 1000, response.status());
+                if (restoration.state !== "authenticated") return { authenticated: false };
+                phase = "state-extraction";
+                const state = await readApprovedState(captureContext, opts.origins);
+                const sessionStorage = opts.captureSessionStorage ? await captureSessionStorage(page, opts.origins) : undefined;
+                return { authenticated: true, captured: { storageState: state, health, ...(sessionStorage ? { sessionStorage } : {}) } };
+              },
+            });
+            const result = await capturePromise;
+            captured = result?.captured;
+            verdict = result?.authenticated === true && captured ? "saved" : "not-captured";
+            if (verdict === "saved") {
+              verifyProxy();
+              if (captureController.signal.aborted) throw new LoginError("login capture was interrupted before publication");
+              phase = "publication";
+              const staged = (dependencies.stageState || stageState)({
+                configDir: opts.configDir, name: opts.name, origins: opts.origins,
+                ...captured, verification: { method: "user-confirmed" }, expectedGeneration,
+              });
+              try {
+                writeLoginAttempt(opts.configDir, attempt, { stagedGeneration: staged.generation });
+                const publish = () => { phase = "publication"; return staged.publish(); };
+                if (helperLease) {
+                  phase = "proxy-binding";
+                  await (dependencies.publishBoundAuthRecord || publishBoundAuthRecord)(opts.configDir, opts.session, opts.name, {
+                    expectedGeneration: helperLease.generation, generation: staged.generation, publish,
+                  });
+                } else publish();
+              } finally {
+                published = staged.published;
+                try { writeLoginAttempt(opts.configDir, attempt, { statePublished: published }); }
+                finally { staged.release(); }
+              }
+            }
+          }
+          const result = {
+            status: verdict, name: opts.name, attempt,
+            cleanupComplete: false, captureConsumed, profileRetained: false,
+            ...(action === "complete" ? { authentication: verdict === "saved" ? "restoration_pending" : "not_captured" } : {}),
+          };
+          phase = "receipt";
+          writeLoginAttempt(opts.configDir, attempt, { status: verdict });
+          writeProtectedResult(opts.configDir, opts.name, result);
+          clearTimeout(timer);
+          phase = "cleanup";
+          await cleanup({ discard: action === "cancel" });
+          result.cleanupComplete = true;
+          result.profileRetained = profileRetained;
+          writeProtectedResult(opts.configDir, opts.name, result);
+          socket.end(JSON.stringify(result));
+        } catch {
+          clearTimeout(timer);
+          const failureCode = stopped ? "interrupted" : captureController?.signal.aborted ? "timeout"
+            : observedStatus >= 400 ? "http_denied" : ["reference-launch", "capture-launch"].includes(phase) ? "launch_failed" : "operation_failed";
+          captureController?.abort();
+          const result = {
+            status: "capture-failed", name: opts.name, attempt,
+            authentication: published ? "saved_unverified" : "not_captured", statePublished: published,
+            cleanupComplete: false, captureConsumed, profileRetained,
+            failure: { phase, code: failureCode,
+              ...(observedStatus >= 400 ? { httpStatus: observedStatus } : {}) },
+          };
+          try { writeProtectedResult(opts.configDir, opts.name, result); }
+          catch { /* Cleanup is mandatory even if the result store is unavailable. */ }
+          try { writeLoginAttempt(opts.configDir, attempt, { status: result.status, failure: result.failure }); }
+          catch { /* Still release browser and proxy ownership. */ }
+          try {
+            await cleanup();
+            result.cleanupComplete = true;
+            result.profileRetained = profileRetained;
+            writeProtectedResult(opts.configDir, opts.name, result);
+          } catch { /* Keep explicit unresolved ownership in the receipt. */ }
+          socket.end(JSON.stringify(result));
+        }
+      });
+    });
+    if (stopped) throw new LoginError("protected login cancelled before opening");
+    profile = await (dependencies.startProtectedLogin || startProtectedLogin)({
+      configDir: opts.configDir, url: opts.url, origins: opts.origins, executable,
+      proxyServer: proxyRelay?.url ?? null,
+      recoveryAttempt: opts.recoveryAttempt, attempt, name: opts.name, captureAuthorized: opts.captureAuthorized,
+    });
+    if (stopped) throw new LoginError("protected login cancelled while opening");
+    ready = true;
+    writeLoginAttempt(opts.configDir, attempt, { status: "awaiting-user" });
+    if (process.connected) process.send(opts.recoveryAttempt
+      ? { status: "ready-for-capture", name: opts.name }
+      : { status: "awaiting-user", name: opts.name, instruction: "Close the dedicated login window and confirm once when finished." });
+    return { close: cleanup };
+  } catch (error) {
+    await cleanup().catch(() => {});
+    if (process.connected) process.send({ error: "protected login could not open; inspect browser availability and proxy binding" });
+    else throw error;
+  }
+}
+
 export async function serveLogin(opts, dependencies = {}) {
+  if (opts.browser.routing === "managed" || process.env.PROMETHEUS_BROWSER_MANAGED === "1") {
+    return serveProtectedLogin(opts, dependencies);
+  }
   let context, cdpBrowser, loginPage, profileDir, closing, beforeSnapshot = null, helperLease = null, proxyRelay = null, busy = false, listening = false, ready = false;
   const closeBrowser = async () => {
     if (cdpBrowser) {
@@ -508,7 +918,10 @@ async function main(argv) {
     case "start": {
       const opts = validateStartArgs(args);
       assertGraphicalSession();
-      assertBundledBrowserInstalled((await import("playwright")).chromium, opts.browser, "login");
+      const protectedLogin = opts.browser.routing === "managed" || process.env.PROMETHEUS_BROWSER_MANAGED === "1";
+      if (protectedLogin) installedChromeExecutable();
+      assertBundledBrowserInstalled((await import("playwright")).chromium,
+        protectedLogin ? taskRoleConfig(opts.browser, "task") : opts.browser, protectedLogin ? "task" : "login");
       process.stdout.write(`${JSON.stringify(await startLogin(opts))}\n`);
       return 0;
     }
@@ -527,10 +940,46 @@ async function main(argv) {
       return status(args);
     case "health":
       return health(args);
+    case "recovery-list":
+      process.stdout.write(`${JSON.stringify(listLoginAttempts(requireConfigDir(args), args.name), null, 2)}\n`);
+      return 0;
+    case "recovery-status": {
+      const configDir = requireConfigDir(args);
+      const value = readLoginAttempt(configDir, args.attempt);
+      if (args.name && args.name !== value.name) throw new LoginError("recovery attempt does not match name");
+      const current = statMetadata(configDir, value.name);
+      const publication = value.stagedGeneration && current?.generation === value.stagedGeneration ? "published"
+        : (current?.generation ?? null) === value.expectedGeneration ? "previous-preserved" : "generation-changed";
+      const binding = value.proxySession ? getSessionAuthRecords(configDir, value.proxySession, {
+        name: value.name, generation: value.stagedGeneration,
+      }) : null;
+      process.stdout.write(`${JSON.stringify({ ...publicLoginAttempt(value), publication,
+        proxyAssociation: !value.proxySession ? "not-required" : publication === "published" &&
+          binding?.generation === value.proxyGeneration && binding.authRecords.includes(value.name) ? "bound" : "not-confirmed",
+      }, null, 2)}\n`);
+      return 0;
+    }
+    case "discard":
+      if (!args.name || args.name === true) throw new LoginError("--name is required for discard");
+      process.stdout.write(`${JSON.stringify(discardLoginAttempt(requireConfigDir(args), args.attempt, args.name))}\n`);
+      return 0;
+    case "recover": {
+      const configDir = requireConfigDir(args);
+      const source = readLoginAttempt(configDir, args.attempt);
+      if (args["authorize-capture"] !== true || !args.name || args.name !== source.name ||
+          source.ownership !== "retained" || source.cleanupComplete !== true || !source.checkUrl) {
+        throw new LoginError("recover requires --name, --attempt, and fresh explicit --authorize-capture; it never starts human sign-in");
+      }
+      const opts = validateStartArgs({ ...args, url: source.checkUrl, origin: source.origins,
+        ...(source.proxySession ? { session: source.proxySession } : {}) });
+      await startLogin({ ...opts, recoveryAttempt: source.attempt, captureAuthorized: true });
+      process.stdout.write(`${JSON.stringify(await loginCommand(configDir, opts.name, "complete"))}\n`);
+      return 0;
+    }
     case "remove":
       return remove(args);
     default:
-      process.stderr.write("usage: opencode-browser-login.mjs <start|complete|cancel|pending|status|health|remove> --config-dir <dir> [--name <name>] ...\n");
+      process.stderr.write("usage: opencode-browser-login.mjs <start|complete|cancel|pending|status|health|remove|recovery-list|recovery-status|recover|discard> --config-dir <dir> [--name <name>] ...\n");
       throw new LoginError(action ? `unknown action: ${action}` : "no action given");
   }
 }

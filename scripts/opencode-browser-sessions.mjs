@@ -29,9 +29,11 @@ const SESSION_RECORD_KEYS = new Set([
   "proxyId",
   "endpointFingerprint",
   "authRecords",
+  "authGenerations",
   "createdAt",
   "rotatedAt",
 ]);
+export const AUTH_GENERATION_BINDINGS_VERSION = 1;
 
 const activeLocalTokens = new Set();
 // Share private redaction state across validated config copies, never across IPC
@@ -1008,6 +1010,11 @@ function validateSessionRecordShape(name, rec) {
       throw new BrowserSessionError(`corrupt proxy registry: invalid auth record name on session '${name}'`);
     }
   }
+  if (rec.authGenerations !== undefined && (!isPlainObject(rec.authGenerations) ||
+      Object.entries(rec.authGenerations).some(([authName, generation]) =>
+        !rec.authRecords.includes(authName) || typeof generation !== "string" || !generation || generation.length > 256))) {
+    throw new BrowserSessionError("corrupt proxy registry: invalid authentication generation bindings");
+  }
   if (typeof rec.createdAt !== "string" || !rec.createdAt) {
     throw new BrowserSessionError(`corrupt proxy registry: invalid createdAt on session '${name}'`);
   }
@@ -1513,11 +1520,45 @@ export async function bindAuthRecord(configDir, sessionName, authName, { expecte
     if (expectedGeneration !== undefined && record.generation !== expectedGeneration) {
       throw new BrowserSessionError(`proxy session '${sessionName}' rotated before auth binding`);
     }
-    if (!record.authRecords.includes(authName)) {
-      record.authRecords.push(authName);
+    if (!record.authRecords.includes(authName)) record.authRecords.push(authName);
+    record.authGenerations ??= {};
+    record.authGenerations[authName] = stateMeta.generation;
+    writeRegistryAtomic(layout, registry);
+    return sanitizeSessionView(sessionName, record);
+  });
+}
+
+// Bind the exact staged generation before publication. Until its atomic rename,
+// readers reject the old generation rather than exposing it under a new route.
+// A known publication failure restores registry bytes under the same lock.
+export async function publishBoundAuthRecord(configDir, sessionName, authName, { expectedGeneration, generation, publish } = {}) {
+  assertValidName(sessionName); assertValidName(authName);
+  if (typeof generation !== "string" || !generation || typeof publish !== "function") throw new BrowserSessionError("staged authentication is required");
+  return withRegistryLock(configDir, layout => {
+    const { exists, registry } = readRegistryStrict(layout.registryPath);
+    const record = registry?.sessions?.[sessionName];
+    if (!exists || !record || record.generation !== expectedGeneration) throw new BrowserSessionError("proxy generation changed before publication");
+    const previous = structuredClone(record);
+    if (!record.authRecords.includes(authName)) record.authRecords.push(authName);
+    record.authGenerations ??= {};
+    record.authGenerations[authName] = generation;
+    writeRegistryAtomic(layout, registry);
+    try { publish(); }
+    catch (error) {
+      registry.sessions[sessionName] = previous;
       writeRegistryAtomic(layout, registry);
+      throw error;
     }
     return sanitizeSessionView(sessionName, record);
+  });
+}
+
+function eligibleAuthRecords(configDir, record) {
+  return record.authRecords.filter(name => {
+    const generation = record.authGenerations && Object.hasOwn(record.authGenerations, name) ? record.authGenerations[name] : undefined;
+    if (generation === undefined) return true; // Existing legacy association.
+    try { return statMetadata(configDir, name)?.generation === generation; }
+    catch { return false; }
   });
 }
 
@@ -1537,6 +1578,10 @@ export async function unbindAuthRecord(configDir, sessionName, authName) {
     const next = record.authRecords.filter((item) => item !== authName);
     if (next.length !== record.authRecords.length) {
       record.authRecords = next;
+      if (record.authGenerations) {
+        delete record.authGenerations[authName];
+        if (!Object.keys(record.authGenerations).length) delete record.authGenerations;
+      }
       writeRegistryAtomic(layout, registry);
     }
     return sanitizeSessionView(sessionName, record);
@@ -1617,6 +1662,7 @@ export async function rotateSession(configDir, rawConfig, { session, retainAssoc
     record.rotatedAt = new Date().toISOString();
     if (!retainAssociations) {
       record.authRecords = [];
+      delete record.authGenerations;
     }
     purgePendingSessionHandoffs(layout, targetSession);
     writeRegistryAtomic(layout, registry);
@@ -1688,6 +1734,7 @@ export async function reconcileSession(configDir, rawConfig, { session, proxyId,
       record.rotatedAt = new Date().toISOString();
       if (!retainAssociations) {
         record.authRecords = [];
+        delete record.authGenerations;
       }
       purgePendingSessionHandoffs(layout, targetSession);
       writeRegistryAtomic(layout, registry);
@@ -1734,7 +1781,7 @@ export async function acquireTaskSession(configDir, rawConfig) {
       session: proxy.session,
       generation: record.generation,
       proxyId: record.proxyId,
-      authRecords: [...record.authRecords],
+      authRecords: eligibleAuthRecords(configDir, record),
       poolEntry,
       ownerId: lease.token,
       release: lease.release,
@@ -1960,7 +2007,7 @@ export async function joinLoginHelper(configDir, rawConfig, { session, handoffId
   }
 }
 
-export function getSessionAuthRecords(configDir, sessionName) {
+export function getSessionAuthRecords(configDir, sessionName, expectedAuth) {
   try {
     assertValidName(sessionName);
   } catch {
@@ -1983,6 +2030,8 @@ export function getSessionAuthRecords(configDir, sessionName) {
     session: sessionName,
     generation: record.generation,
     proxyId: record.proxyId,
-    authRecords: [...record.authRecords],
+    authRecords: eligibleAuthRecords(configDir, record).filter(name =>
+      !expectedAuth || name !== expectedAuth.name || !record.authGenerations || !Object.hasOwn(record.authGenerations, name) ||
+      record.authGenerations[name] === expectedAuth.generation),
   };
 }

@@ -105,10 +105,11 @@ function validateCdpOptions(value) {
 
 export function validateBrowserConfig(config) {
   if (!config || typeof config !== "object" || Array.isArray(config) ||
-      Object.keys(config).some((key) => !["channel", "profile", "automationCompatibility", "executionMode", "launchOptions", "contextOptions", "cdpOptions", "identityProfile", "humanize", "proxy", "captcha"].includes(key)) ||
+      Object.keys(config).some((key) => !["routing", "channel", "profile", "automationCompatibility", "executionMode", "launchOptions", "contextOptions", "cdpOptions", "identityProfile", "humanize", "proxy", "captcha"].includes(key)) ||
       !["default", "chromium", "chrome", "msedge"].includes(config.channel)) {
     throw new Error("browser must specify channel: default, chromium, chrome, or msedge");
   }
+  if (config.routing !== undefined && !["managed", "legacy"].includes(config.routing)) throw new Error("routing must be managed or legacy");
   if (config.humanize !== undefined && typeof config.humanize !== "boolean") throw new Error("humanize must be boolean");
   if (config.automationCompatibility !== undefined && typeof config.automationCompatibility !== "boolean") {
     throw new Error("automationCompatibility must be boolean");
@@ -157,6 +158,7 @@ export function validateBrowserConfig(config) {
   }
   return {
     channel: config.channel,
+    ...(config.routing !== undefined ? { routing: config.routing } : {}),
     ...(config.automationCompatibility !== undefined ? { automationCompatibility: config.automationCompatibility } : {}),
     ...(config.humanize !== undefined ? { humanize: config.humanize } : {}),
     ...(config.profile !== undefined ? { profile: profile.id } : {}),

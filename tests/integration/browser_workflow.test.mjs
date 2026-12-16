@@ -15,16 +15,16 @@ test("the rule selects user, project, then managed workflow without forcing mana
     assert.ok(current > previous, `missing or out-of-order precedence: ${step}`);
     previous = current;
   }
-  assert.match(text, /may share a headed task window/);
+  assert.match(text, /interactive tasks are unsupported/);
   assert.match(text, /read `\.\.\/docs\/resource-selection\.md`/);
-  assert.match(text, /apply its managed mode and login procedures only when using the default managed workflow/);
+  assert.match(text, /managed mode and login procedures apply only to the default managed workflow/);
   assert.doesNotMatch(text, /opencode-browser-login\.mjs|tools for every browser action/);
 });
 
 test("browser tool procedures apply in user/project-selected workflows", async () => {
   const rule = await load("rules/resource-selection.md");
-  assert.match(rule, /when using `prometheus-browser`, read `\.\.\/docs\/resource-selection\.md` relative to this rule before browser actions/);
-  assert.match(rule, /follow its relevant tool procedures even in user\/project-selected workflows/);
+  assert.match(rule, /before `prometheus-browser` actions, read `\.\.\/docs\/resource-selection\.md` relative to this rule/);
+  assert.match(rule, /tool procedures apply in all workflows/);
   const reference = await load("docs/RESOURCE-SELECTION.md");
   assert.match(reference, /before using `prometheus-browser`, read the relevant tool procedures here\. this requirement also applies in user\/project-selected workflows/);
   assert.match(reference, /apply managed mode and login procedures only when the policy selects the default managed workflow/);
@@ -93,9 +93,10 @@ test("rewritten procedures retain paid authorization, unknown outcomes, and huma
     "cart approval does not authorize checkout",
     "do not replay the action",
     "a retry requires a new explicit decision and authorization",
-    "during takeover, do not record, poll, or automate",
-    "only after explicit user confirmation",
-    "before other actions, call `browser_snapshot` on the original page",
+    "managed interactive task browsing is unsupported",
+    "without prior debugging",
+    "close that window and confirm once",
+    "do not promise a cart handoff",
     "no real storefront cart or checkout has been qualified",
   ]) assert.ok(shopping.includes(clause), `missing shopping restriction: ${clause}`);
 });

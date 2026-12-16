@@ -10,6 +10,8 @@ import path from "node:path";
 import { execFile, execFileSync, fork, spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { EventEmitter } from "node:events";
+import { startProtectedLogin, installedChromeExecutable, macLoginWindowClosed } from "../../scripts/opencode-browser-login-profile.mjs";
 import { chromium } from "playwright";
 import {
   browserLaunchOptions,
@@ -21,6 +23,7 @@ import {
 import {
   acquireTaskSession,
   bindAuthRecord,
+  publishBoundAuthRecord,
   BrowserSessionError,
   createSession,
   getSessionAuthRecords,
@@ -35,7 +38,7 @@ import {
   rotateSession,
   showSession,
 } from "../../scripts/opencode-browser-sessions.mjs";
-import { loadStateForOrigin, saveState, statMetadata } from "../../scripts/opencode-browser-state.mjs";
+import { loadStateForOrigin, saveState, stageState, statMetadata } from "../../scripts/opencode-browser-state.mjs";
 import * as login from "../../scripts/opencode-browser-login.mjs";
 import { profile } from "../../scripts/browser-profile.mjs";
 import { readProxyList } from "../../scripts/opencode-browser-proxy-list.mjs";
@@ -126,6 +129,9 @@ function createAuthProxyFixture(t, opts = {}) {
       res.end("bad proxy url");
       return;
     }
+    if (opts.loopbackOnly && !["127.0.0.1", "localhost", "[::1]"].includes(target.hostname)) {
+      res.writeHead(403); res.end(); return;
+    }
     const headers = { ...req.headers };
     delete headers["proxy-authorization"];
     delete headers["proxy-connection"];
@@ -166,6 +172,10 @@ function createAuthProxyFixture(t, opts = {}) {
     const lastColon = req.url.lastIndexOf(":");
     const host = req.url.slice(0, lastColon).replace(/^\[(.*)\]$/, "$1");
     const port = Number(req.url.slice(lastColon + 1));
+    if (opts.loopbackOnly && !["127.0.0.1", "localhost", "::1"].includes(host)) {
+      clientSocket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
     const targetSocket = net.connect({ host, port }, () => {
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head && head.length) targetSocket.write(head);
@@ -1330,4 +1340,188 @@ test("browser_rotate_proxy rejects cleanly when proxy is not configured", async 
   const res = await mcp.call("browser_rotate_proxy", {});
   assert.equal(res.isError, true);
   assert.match(mcp.textOf(res), /proxy is not configured/i);
+});
+
+test("a crash after proxy binding but before publication preserves old authentication and rejects the mismatched generation", async t => {
+  const root = makeConfigDir(t, "crash-binding-");
+  const config = { channel: "chromium", proxy: { session: "fixture", strategy: "round-robin",
+    pool: [{ id: "fixture", server: "http://127.0.0.1:9" }] } };
+  const session = await createSession(root, config);
+  const state = { configDir: root, name: "site", origins: ["https://fixture.example"],
+    storageState: { cookies: [], origins: [] } };
+  saveState(state);
+  await bindAuthRecord(root, "fixture", "site");
+  const file = path.join(root, "prometheus-sessions", "site.json");
+  const before = fs.readFileSync(file);
+  const script = `import { stageState } from ${JSON.stringify(pathToFileURL(path.join(repoRoot, "scripts/opencode-browser-state.mjs")).href)};
+    import { publishBoundAuthRecord } from ${JSON.stringify(pathToFileURL(path.join(repoRoot, "scripts/opencode-browser-sessions.mjs")).href)};
+    const state = stageState(${JSON.stringify(state)});
+    await publishBoundAuthRecord(${JSON.stringify(root)}, "fixture", "site", {
+      expectedGeneration: ${session.generation}, generation: state.generation,
+      publish: () => process.kill(process.pid, "SIGKILL")
+    });`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "ignore" });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM"); });
+  const result = await new Promise(resolve => child.once("exit", (code, signal) => resolve({ code, signal })));
+  assert.equal(result.signal, "SIGKILL");
+  assert.equal(fs.readFileSync(file).equals(before), true);
+  assert.deepEqual(getSessionAuthRecords(root, "fixture").authRecords, []);
+});
+
+test("staged proxy publication preserves previous authentication on failure and binds only the exact new generation", async t => {
+  const root = makeConfigDir(t, "staged-");
+  const config = { channel: "chromium", proxy: { session: "staged", strategy: "round-robin",
+    pool: [{ id: "fixture", server: "http://127.0.0.1:9" }] } };
+  const session = await createSession(root, config);
+  const state = { configDir: root, name: "site", origins: ["https://fixture.example"],
+    storageState: { cookies: [], origins: [] }, verification: { method: "user-confirmed" } };
+  saveState(state);
+  await bindAuthRecord(root, "staged", "site");
+  const file = path.join(root, "prometheus-sessions", "site.json");
+  const previous = fs.readFileSync(file);
+  const expectedGeneration = statMetadata(root, "site").generation;
+  const failed = stageState({ ...state, expectedGeneration });
+  try {
+    await assert.rejects(publishBoundAuthRecord(root, "staged", "site", {
+      expectedGeneration: session.generation, generation: failed.generation,
+      publish: () => {
+        assert.equal(fs.readFileSync(file).equals(previous), true);
+        assert.deepEqual(getSessionAuthRecords(root, "staged").authRecords, []);
+        throw new Error("fixture publication failed");
+      },
+    }), /fixture publication failed/);
+  } finally { failed.release(); }
+  assert.equal(fs.readFileSync(file).equals(previous), true);
+  assert.deepEqual(getSessionAuthRecords(root, "staged").authRecords, ["site"]);
+  const next = stageState({ ...state, expectedGeneration });
+  try {
+    await publishBoundAuthRecord(root, "staged", "site", {
+      expectedGeneration: session.generation, generation: next.generation, publish: () => next.publish(),
+    });
+  } finally { next.release(); }
+  assert.equal(statMetadata(root, "site").generation, next.generation);
+  assert.deepEqual(getSessionAuthRecords(root, "staged").authRecords, ["site"]);
+  saveState(state);
+  assert.deepEqual(getSessionAuthRecords(root, "staged").authRecords, []);
+});
+
+for (const actualHeaded of [false, true]) test(`protected capture keeps the real authenticated proxy route and session generation (${actualHeaded ? "actual ordinary Chrome" : "simulated human"})`, {
+  skip: testChannel !== "chrome" || testMode !== "headless" || actualHeaded && process.platform !== "darwin", timeout: 30000,
+}, async t => {
+  const dir = makeConfigDir(t, "pp-");
+  const cert = generateSelfSignedCert(t, dir);
+  const credentials = { username: "fixture-user", password: "fixture-password" };
+  const credentialsFile = "prometheus-proxy-secrets/protected.json";
+  writeSecretFile(dir, credentialsFile, credentials);
+  const proxy = createAuthProxyFixture(t, { ...credentials, loopbackOnly: true });
+  const server = await proxy.start();
+  let authenticatedHuman;
+  const humanAccess = new Promise(resolve => { authenticatedHuman = resolve; });
+  const target = https.createServer({ key: cert.key, cert: cert.cert }, (req, res) => {
+    assert.equal(req.headers["proxy-authorization"], undefined);
+    const signedIn = (req.headers.cookie || "").includes("persisted=fixture");
+    if (actualHeaded && !req.headers["x-fixture-phase"] && req.url === "/") {
+      res.writeHead(302, { location: "/account", "set-cookie": "persisted=fixture; Max-Age=3600; Path=/; Secure; HttpOnly" });
+      res.end();
+      return;
+    }
+    if (actualHeaded && req.url === "/account" && signedIn) authenticatedHuman();
+    res.end(`<button id="account-menu" ${signedIn ? "" : "hidden"}>Account</button>
+      <button id="login-control" ${signedIn ? "hidden" : ""}>Log in</button>
+      ${signedIn ? "<p>Private protected proxy task</p>" : ""}`);
+  });
+  await new Promise(resolve => target.listen(0, "127.0.0.1", resolve));
+  t.after(() => { target.closeAllConnections(); return new Promise(resolve => target.close(resolve)); });
+  const origin = `https://127.0.0.1:${target.address().port}`;
+  const config = { routing: "managed", channel: "chromium", proxy: {
+    session: "protected", strategy: "round-robin", pool: [{ id: "pinned", server, credentialsFile }],
+  } };
+  writeBrowserSettings(dir, config);
+  await createSession(dir, config);
+  const handoff = await issueLoginHandoff(dir, config);
+  let child;
+  if (!actualHeaded) {
+    child = new EventEmitter();
+    child.exitCode = null; child.signalCode = null;
+    child.kill = () => { child.exitCode = 0; child.emit("exit", 0, null); };
+  }
+  let profileDirectory, relay;
+  const pinned = options => ({ ...options, args: [
+    ...(options.args || []), `--ignore-certificate-errors-spki-list=${cert.spkiPin}`, "--proxy-bypass-list=<-loopback>",
+  ] });
+  const engine = {
+    executablePath: () => chromium.executablePath(),
+    launch: async options => {
+      assert.equal(options.proxy.server, relay);
+      const browser = await chromium.launch(pinned(options));
+      const newContext = browser.newContext.bind(browser);
+      browser.newContext = async options => {
+        const context = await newContext(options);
+        await context.setExtraHTTPHeaders({ "X-Fixture-Phase": "reference" });
+        return context;
+      };
+      return browser;
+    },
+    launchPersistentContext: async (directory, options) => {
+      assert.equal(options.proxy.server, relay);
+      const context = await chromium.launchPersistentContext(directory, pinned(options));
+      await context.setExtraHTTPHeaders({ "X-Fixture-Phase": "capture" });
+      return context;
+    },
+  };
+  const handle = await login.serveLogin({
+    configDir: dir, name: "protected", url: `${origin}/`, origins: [origin], browser: config,
+    session: "protected", handoffId: handoff.handoffId,
+  }, { chromium: engine, startProtectedLogin: options => {
+    relay = options.proxyServer;
+    return startProtectedLogin(options, { spawn: (_executable, args, launchOptions) => {
+      profileDirectory = args.find(arg => arg.startsWith("--user-data-dir=")).slice("--user-data-dir=".length);
+      assert.ok(args.includes(`--proxy-server=${relay}`));
+      assert.doesNotMatch(args.join(" "), /remote-debugging|headless|enable-automation/);
+      if (actualHeaded) {
+        child = spawn(_executable, [...args, `--ignore-certificate-errors-spki-list=${cert.spkiPin}`,
+          "--proxy-bypass-list=<-loopback>", "--disable-background-networking"], launchOptions);
+        return child;
+      }
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    } });
+  } });
+  t.after(() => handle.close());
+  await assert.rejects(rotateSession(dir, config), /login helper is active/);
+  if (actualHeaded) {
+    let timer;
+    try {
+      await Promise.race([humanAccess, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("ordinary fixture Chrome did not authenticate")), 10000);
+      })]);
+    } finally { clearTimeout(timer); }
+    assert.equal(await macLoginWindowClosed(child.pid), false, "actual ordinary document window must prevent closure");
+  } else {
+    const seed = await chromium.launchPersistentContext(profileDirectory, {
+      executablePath: installedChromeExecutable(), channel: "chrome", headless: true,
+      ignoreDefaultArgs: ["--use-mock-keychain", "--password-store=basic"],
+    });
+    await seed.addCookies([{ name: "persisted", value: "fixture", url: origin, expires: Math.floor(Date.now() / 1000) + 3600 }]);
+    await seed.close();
+  }
+  const exited = new Promise(resolve => child.once("exit", resolve));
+  child.kill("SIGTERM");
+  await exited;
+  const result = await login.loginCommand(dir, "protected", "complete");
+  assert.equal(result.status, "saved");
+  assert.equal(result.cleanupComplete, true);
+  assert.ok(proxy.connectRequests.filter(request => request.target === `127.0.0.1:${target.address().port}`).length >= 2);
+  assert.equal(showSession(dir, "protected").generation, handoff.generation);
+  assert.deepEqual(showSession(dir, "protected").authRecords, ["protected"]);
+  const mcp = spawnMcpClient({ PROMETHEUS_CONFIG_DIR: dir, TEST_PROXY_SPKI: cert.spkiPin, TEST_PROXY_PHASE: "task",
+    NODE_OPTIONS: `--import=${path.join(repoRoot, "tests/integration/browser_proxy_spki_preload.mjs")}` });
+  t.after(() => mcp.close());
+  const anonymous = await mcp.call("browser_navigate", { url: `${origin}/`, authentication: "anonymous" });
+  assert.equal(anonymous.isError, undefined, mcp.textOf(anonymous));
+  assert.doesNotMatch(mcp.textOf(await mcp.call("browser_snapshot")), /Private protected proxy task/);
+  const restored = await mcp.call("browser_navigate", { url: `${origin}/` });
+  assert.equal(restored.isError, undefined, mcp.textOf(restored));
+  assert.match(mcp.textOf(await mcp.call("browser_snapshot")), /Private protected proxy task/);
+  t.diagnostic(`Actual reference, Chrome capture and restored Chromium task used the pinned proxy; ordinary phase ${actualHeaded ? "used actual uninstrumented headed Chrome and synthetic server authentication" : "was simulated"}. Not a live-site or human sign-in trial.`);
 });

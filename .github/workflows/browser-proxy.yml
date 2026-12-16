@@ -48,6 +48,9 @@ jobs:
       - name: Headless proxy fixtures and session diagnostics
         if: matrix.mode == 'headless'
         run: node --test --test-timeout=300000 tests/integration/browser_proxy_list.test.mjs tests/integration/browser_sessions.test.mjs tests/integration/browser_proxy.test.mjs tests/integration/browser_background_denial.test.mjs
+      - name: Managed browser routing and owned worker regressions
+        if: matrix.mode == 'headless'
+        run: node --test --test-concurrency=2 --test-timeout=300000 tests/integration/browser_managed_mcp.test.mjs tests/integration/browser_authority.test.mjs tests/integration/browser_routing.test.mjs tests/integration/browser_cross_tool_routing.test.mjs tests/integration/browser_login_profile.test.mjs tests/integration/browser_login_recovery.test.mjs tests/integration/browser_protected_worker.test.mjs tests/integration/browser_profile.test.mjs
       - name: Virtual-display proxy fixtures and session diagnostics
         if: matrix.mode == 'virtual-display'
         run: xvfb-run --auto-servernum --server-args='-screen 0 1280x1024x24 -nolisten tcp' env PROMETHEUS_VIRTUAL_DISPLAY=1 node --test --test-timeout=300000 tests/integration/browser_proxy_list.test.mjs tests/integration/browser_sessions.test.mjs tests/integration/browser_proxy.test.mjs

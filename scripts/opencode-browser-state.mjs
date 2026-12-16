@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createHash, randomUUID } from "node:crypto";
 import { normaliseHealthContext } from "./opencode-browser-health.mjs";
 
 export const SESSIONS_DIRNAME = "prometheus-sessions";
@@ -118,30 +119,77 @@ function safeNormaliseHealth(health, origins) {
   }
 }
 
-export function saveState({ configDir, name, origins, storageState, sessionStorage, verification, health }) {
+export function stageState(options) {
+  return saveState({ ...options, staged: true });
+}
+
+export function saveState({ configDir, name, origins, storageState, sessionStorage, verification, health, expectedGeneration, staged = false }) {
   assertValidName(name);
   const normOrigins = normaliseOrigins(origins);
   if (!storageState || typeof storageState !== "object") throw new BrowserStateError("storageState object is required");
   ensureSessionsDir(configDir);
   const file = recordPath(configDir, name);
-  const filtered = filterState(normOrigins, storageState, sessionStorage);
-  const record = {
-    schemaVersion: STATE_SCHEMA_VERSION,
-    name,
-    origins: normOrigins,
-    capturedAt: new Date().toISOString(),
-    storageState: filtered.storageState,
-    ...(filtered.sessionStorage ? { sessionStorage: filtered.sessionStorage } : {}),
+  const lock = `${file}.lock`;
+  let handle;
+  try { handle = fs.openSync(lock, "wx", 0o600); }
+  catch (error) {
+    if (error.code === "EEXIST") throw new BrowserStateError("authentication record is being updated; reconcile ownership before retrying");
+    throw error;
+  }
+  const tmp = `${file}.tmp-${randomUUID()}`;
+  let retained = false, released = false, published = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    try {
+      try { fs.unlinkSync(tmp); } catch (error) { if (error.code !== "ENOENT") throw error; }
+    } finally {
+      fs.closeSync(handle);
+      fs.unlinkSync(lock);
+    }
   };
-  const normalizedVerification = normaliseVerification(verification);
-  if (normalizedVerification) record.verification = normalizedVerification;
-  const normalizedHealth = safeNormaliseHealth(health, normOrigins);
-  if (normalizedHealth) record.health = normalizedHealth;
-  const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch {}
-  fs.renameSync(tmp, file);
-  return file;
+  try {
+    if (expectedGeneration !== undefined) {
+      const current = readRecord(configDir, name);
+      if ((current?.generation ?? null) !== expectedGeneration) {
+        throw new BrowserStateError("authentication generation changed; stale capture was not published");
+      }
+    }
+    const filtered = filterState(normOrigins, storageState, sessionStorage);
+    const record = {
+      schemaVersion: STATE_SCHEMA_VERSION,
+      name,
+      generation: randomUUID(),
+      origins: normOrigins,
+      capturedAt: new Date().toISOString(),
+      storageState: filtered.storageState,
+      ...(filtered.sessionStorage ? { sessionStorage: filtered.sessionStorage } : {}),
+    };
+    const normalizedVerification = normaliseVerification(verification);
+    if (normalizedVerification) record.verification = normalizedVerification;
+    const normalizedHealth = safeNormaliseHealth(health, normOrigins);
+    if (normalizedHealth) record.health = normalizedHealth;
+    fs.writeFileSync(tmp, JSON.stringify(record), { mode: 0o600, flag: "wx" });
+    try { fs.chmodSync(tmp, 0o600); } catch {}
+    if (staged) {
+      retained = true;
+      return {
+        generation: record.generation,
+        get published() { return published; },
+        publish() {
+          if (released || published) throw new BrowserStateError("staged authentication is no longer publishable");
+          fs.renameSync(tmp, file);
+          published = true;
+          return file;
+        },
+        release,
+      };
+    }
+    fs.renameSync(tmp, file);
+    return file;
+  } finally {
+    if (!retained) release();
+  }
 }
 
 export function readRecord(configDir, name) {
@@ -156,6 +204,12 @@ export function readRecord(configDir, name) {
   if (parsed.schemaVersion !== STATE_SCHEMA_VERSION) {
     throw new BrowserStateError(`unsupported state schema version ${parsed.schemaVersion} in ${file}`);
   }
+  // Legacy records acquire a stable identity without rewriting private state.
+  if (parsed.generation === undefined) {
+    parsed.generation = `legacy-${createHash("sha256").update(raw).digest("hex")}`;
+  } else if (typeof parsed.generation !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(parsed.generation)) {
+    throw new BrowserStateError("invalid authentication generation");
+  }
   return parsed;
 }
 
@@ -166,6 +220,8 @@ export function loadStateForOrigin({ configDir, name, origin }) {
   if (!record || !record.origins.includes(normOrigin)) return null;
   const filtered = filterState(record.origins, record.storageState, record.sessionStorage);
   return {
+    name: record.name,
+    generation: record.generation,
     storageState: filtered.storageState,
     sessionStorage: filtered.sessionStorage || null,
     verification: normaliseVerification(record.verification) || null,
@@ -181,6 +237,7 @@ export function statMetadata(configDir, name) {
   const health = safeNormaliseHealth(record.health, record.origins);
   return {
     name: record.name,
+    generation: record.generation,
     origins: record.origins.slice(),
     capturedAt: record.capturedAt,
     hasSessionStorage: Boolean(record.sessionStorage),

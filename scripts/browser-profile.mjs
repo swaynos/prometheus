@@ -11,8 +11,8 @@ import { browserConfigFromEnv, validateBrowserConfig } from './opencode-browser-
 import { hasActiveSessionOwners } from './opencode-browser-sessions.mjs';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const files = ['state', 'health', 'runtime', 'service', 'login', 'humanize', 'sessions', 'proxy-list', '2captcha', 'captcha-types', 'captcha-page', 'challenge', 'budget'].map(x => `opencode-browser-${x}.mjs`).concat('opencode-playwright-mcp.mjs', 'browser-profiles.mjs', 'browser-sessions.mjs', 'browser-budget.mjs');
-const inventory = [...files, 'rules/resource-selection.md', 'docs/RESOURCE-SELECTION.md', 'docs/BROWSER-OPERATIONS.md', 'docs/BROWSER-2CAPTCHA.md', 'docs/BROWSER-SHOPPING-WORKFLOW.md', '.env.example', 'proxies.txt.example', 'package.json', 'package-lock.json'];
+const files = ['state', 'health', 'components', 'routing', 'scope', 'authority', 'native', 'worker', 'runtime', 'service', 'login', 'login-profile', 'login-recovery', 'humanize', 'sessions', 'proxy-list', '2captcha', 'captcha-types', 'captcha-page', 'challenge', 'budget'].map(x => `opencode-browser-${x}.mjs`).concat('opencode-playwright-mcp.mjs', 'browser-profiles.mjs', 'browser-sessions.mjs', 'browser-budget.mjs');
+const inventory = [...files, 'rules/resource-selection.md', 'docs/RESOURCE-SELECTION.md', 'docs/BROWSER-ROUTING.md', 'docs/BROWSER-OPERATIONS.md', 'docs/BROWSER-2CAPTCHA.md', 'docs/BROWSER-SHOPPING-WORKFLOW.md', '.env.example', 'proxies.txt.example', 'package.json', 'package-lock.json'];
 const historical = new Set([...inventory, 'docs/BROWSER-MIGRATION.md']);
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const legacy = 'cuddly-winner-browser';
@@ -45,6 +45,7 @@ function configValue(text) {
   if (value.mcp !== undefined && (!object(value.mcp) || !object(value.mcp.servers))) throw new Error('Expected V2 mcp.servers configuration');
   if (value.commands !== undefined && !object(value.commands)) throw new Error('Expected commands object');
   if (value.instructions !== undefined && (!Array.isArray(value.instructions) || value.instructions.some(x => typeof x !== 'string'))) throw new Error('Expected instructions array');
+  if (value.plugins !== undefined && !Array.isArray(value.plugins)) throw new Error('Expected plugins array');
   return value;
 }
 function configAt(root) {
@@ -79,6 +80,10 @@ function readReceipt(file, root) {
   let receipt;
   try { receipt = JSON.parse(fs.readFileSync(file, 'utf8')); }
   catch { throw new Error('Invalid private migration receipt; inspect manually'); }
+  return validateReceipt(receipt, root);
+}
+function validateReceipt(receipt, root, depth = 0) {
+  if (!receipt || depth > 1) throw new Error('Invalid nested migration receipt');
   if (receipt.version !== 2 || receipt.root !== root) throw new Error('Unsupported receipt or configuration root; reconcile manually');
   if (path.dirname(receipt.backup) !== path.join(root, 'prometheus-browser-backups') || !/^[a-f0-9-]{36}$/.test(path.basename(receipt.backup))) throw new Error('Unsafe backup path');
   safeRoot(receipt.backup);
@@ -89,10 +94,15 @@ function readReceipt(file, root) {
     return !Array.isArray(keys) || !x.before || !x.after || !(
       isDeepStrictEqual(keys, ['mcp', 'servers', managed]) || isDeepStrictEqual(keys, ['mcp', 'servers', legacy]) ||
       isDeepStrictEqual(keys, ['commands', 'browser']) ||
+      keys.length === 2 && keys[0] === 'plugins' && Number.isSafeInteger(keys[1]) && keys[1] >= 0 ||
       /^(permissions|policies)\/\d+\/(action|resource)$/.test(keys.join('/')) ||
       /^agents\/[^/]+\/(permissions|policies)\/\d+\/(action|resource)$/.test(keys.join('/')));
   })) throw new Error('Unsafe configuration change in receipt');
   if (receipt.config.retiredRule && receipt.config.retiredRule !== path.join(root, 'rules/resource-selection.md')) throw new Error('Unsafe retired instruction path');
+  if (receipt.settings && (receipt.settings.file !== path.join(root, 'prometheus-browser.json') ||
+      !(receipt.settings.after === null || /^[a-f0-9]{64}$/.test(receipt.settings.after)) || !receipt.settings.originalRouting ||
+      !(receipt.settings.before === null || typeof receipt.settings.before?.data === 'string'))) throw new Error('Unsafe routing settings receipt');
+  if (receipt.previous) validateReceipt(receipt.previous, root, depth + 1);
   return receipt;
 }
 
@@ -104,6 +114,11 @@ function drift(receipt, config, runtime) {
   if (receipt.config.file !== config.file || receipt.config.changes.some(x => !isDeepStrictEqual(get(config.value, x.keys), decoded(x.after))) ||
       !config.value.instructions?.includes(path.join(runtime, 'rules/resource-selection.md')) ||
       receipt.config.retiredRule && config.value.instructions.includes(receipt.config.retiredRule)) changed.push(config.file);
+  if (receipt.settings) {
+    try {
+      if (!regular(receipt.settings.file) || JSON.parse(fs.readFileSync(receipt.settings.file, 'utf8')).routing !== 'managed') changed.push(receipt.settings.file);
+    } catch { changed.push(receipt.settings.file); }
+  }
   return changed;
 }
 
@@ -122,9 +137,9 @@ function configuration(config, root, runtime, sourceRoot, previous) {
     if (original || !isDeepStrictEqual(before, value)) changes.push({ keys, before: original?.before ?? encoded(before), after: encoded(value) });
   }
   const old = config.value.mcp?.servers?.[legacy];
-  const entry = previous ? config.value.mcp.servers[managed] : { ...(old || {}), type: 'local',
+  const entry = structuredClone(previous ? config.value.mcp.servers[managed] : { ...(old || {}), type: 'local',
     command: [old?.command?.[0] || process.execPath, path.join(runtime, 'opencode-playwright-mcp.mjs')],
-    environment: Object.fromEntries(Object.entries(old?.environment || {}).map(([key, value]) => [key.replace(/^CUDDLY_WINNER_/, 'PROMETHEUS_'), value])), codemode: old ? old.codemode ?? true : false };
+    environment: Object.fromEntries(Object.entries(old?.environment || {}).map(([key, value]) => [key.replace(/^CUDDLY_WINNER_/, 'PROMETHEUS_'), value])), codemode: old ? old.codemode ?? true : false });
   if (!previous) {
     for (const [key, value] of Object.entries(old?.environment || {})) {
       const renamed = key.replace(/^CUDDLY_WINNER_/, 'PROMETHEUS_');
@@ -134,9 +149,20 @@ function configuration(config, root, runtime, sourceRoot, previous) {
     delete entry.enabled;
     if (old?.enabled === false) entry.disabled = true;
   }
+  entry.environment ??= {};
+  entry.environment.PROMETHEUS_BROWSER_MANAGED = '1';
   edit(['mcp', 'servers', managed], entry);
   if (old || previous?.config.changes.some(x => isDeepStrictEqual(x.keys, ['mcp', 'servers', legacy]))) edit(['mcp', 'servers', legacy], undefined);
   edit(['commands', 'browser'], browserCommand(runtime));
+  const pluginEntry = { package: runtime, options: {
+    configDir: root, nodeExecutable: process.execPath, environment: structuredClone(entry.environment),
+  } };
+  const priorPlugin = previous?.config.changes.find(item => item.keys[0] === 'plugins');
+  const pluginIndex = priorPlugin?.keys[1] ?? (config.value.plugins || []).length;
+  if (!priorPlugin && (config.value.plugins || []).some(item => item === runtime || item?.package === runtime)) {
+    throw new Error('Unowned native browser plugin registration exists; reconcile it before installing');
+  }
+  edit(['plugins', pluginIndex], pluginEntry);
   // Only migrate permission/policy patterns, not arbitrary objects with an action field.
   function patterns(value, keys) {
     if (!value || typeof value !== 'object') return;
@@ -184,6 +210,17 @@ function restoreConfig(receipt, config, runtime) {
   return { data: Buffer.from(text), mode: fs.statSync(config.file).mode & 0o777 };
 }
 
+function restoreRoutingSettings(receipt) {
+  const settings = receipt.settings;
+  if (!settings) return undefined;
+  if (matches(settings.file, settings.after)) {
+    return settings.before ? { data: Buffer.from(settings.before.data, 'base64'), mode: settings.before.mode } : null;
+  }
+  // Preserve unrelated settings edits. Only undo the field this installer owns.
+  const text = fs.readFileSync(settings.file, 'utf8');
+  return { data: Buffer.from(set(text, ['routing'], decoded(settings.originalRouting))), mode: 0o600 };
+}
+
 function verifyRuntime(stage, config, environment) {
   // A real blank-page launch checks the selected browser and display dependencies without loading accounts.
   for (const [name, version] of Object.entries(JSON.parse(fs.readFileSync(path.join(stage, 'package.json'), 'utf8')).dependencies)) {
@@ -193,7 +230,7 @@ function verifyRuntime(stage, config, environment) {
   }
   const probe = path.join(stage, '.verify.mjs');
   const { proxy: _omittedProxy, ...probeConfig } = config || {};
-  fs.writeFileSync(probe, `import { chromium } from 'playwright';\nimport { enterTaskDisplay } from './opencode-browser-service.mjs';\nimport { createTaskContext } from './opencode-browser-runtime.mjs';\nconst config = ${JSON.stringify(probeConfig)};\nawait enterTaskDisplay(config);\nconst { browser, context } = await createTaskContext(chromium, config);\ntry { await (await context.newPage()).goto('about:blank'); } finally { await browser.close(); }\n`, { mode: 0o600, flag: 'wx' });
+  fs.writeFileSync(probe, `import { chromium } from 'playwright';\nimport { enterTaskDisplay } from './opencode-browser-service.mjs';\nimport { createTaskContext } from './opencode-browser-runtime.mjs';\nimport { taskRoleConfig } from './opencode-browser-routing.mjs';\nconst selected = ${JSON.stringify(probeConfig)};\nconst config = selected.routing === 'managed' ? taskRoleConfig(selected, 'task') : selected;\nawait enterTaskDisplay(config);\nconst { browser, context } = await createTaskContext(chromium, config);\ntry { await (await context.newPage()).goto('about:blank'); } finally { await browser.close(); }\n`, { mode: 0o600, flag: 'wx' });
   try { execFileSync(process.execPath, [probe], { env: { ...process.env, ...environment, PROMETHEUS_VIRTUAL_DISPLAY: '' }, stdio: 'pipe', timeout: 30000 }); }
   catch { throw new Error('Browser readiness check failed; install the selected Playwright browser (and xvfb/xauth for Linux virtual-display), then retry. No cutover was published.'); }
   finally { fs.unlinkSync(probe); }
@@ -250,8 +287,8 @@ function recover(pendingFile, receiptFile, root, runtime) {
   return { operation: 'rollback', recovered: true, restartRequired: true };
 }
 
-export function profile(operation, { root, migrate = false, quiescent = false, prepare, verify = verifyRuntime, sourceRoot = source } = {}) {
-  if (!['install', 'status', 'remove', 'rollback'].includes(operation)) throw new Error('Expected install, status, remove, or rollback');
+export function profile(operation, { root, migrate = false, quiescent = false, discardRuntimeDrift = false, cleanLauncherPreferences = false, prepare, verify = verifyRuntime, sourceRoot = source } = {}) {
+  if (!['install', 'status', 'remove', 'rollback', 'restore-previous'].includes(operation)) throw new Error('Expected install, status, remove, rollback, or restore-previous');
   root = path.resolve(root || path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'opencode'));
   safeRoot(root);
   const runtime = path.join(root, managed);
@@ -274,7 +311,12 @@ export function profile(operation, { root, migrate = false, quiescent = false, p
     for (const name of ['cuddly-winner-logins', 'prometheus-logins']) {
       const directory = path.join(root, name);
       safeRoot(directory);
-      if (stat(directory) && fs.readdirSync(directory).length) throw new Error('Login coordination records exist; inspect and finish/cancel handoffs first');
+      if (stat(directory) && fs.readdirSync(directory).some(entry => {
+        if (entry !== 'profiles') return true;
+        const profiles = path.join(directory, entry);
+        safeRoot(profiles);
+        return fs.readdirSync(profiles).length > 0;
+      })) throw new Error('Login coordination records exist; inspect and finish/cancel handoffs first');
     }
     if (hasActiveSessionOwners(root)) {
       throw new Error('Active proxy session owners or login helpers exist; close them before migrating or removing');
@@ -285,20 +327,107 @@ export function profile(operation, { root, migrate = false, quiescent = false, p
     }
     const receipt = readReceipt(receiptFile, root);
     const config = configAt(root);
-    if (receipt && drift(receipt, config, runtime).length) throw new Error('Existing installation has managed-file or configuration drift; preserve it and reconcile manually');
+    const changed = receipt ? drift(receipt, config, runtime) : [];
+    const ownedRuntimePaths = new Set(receipt?.files.map(item => path.join(runtime, item.name)) || []);
+    if (changed.length && !(operation === 'install' && discardRuntimeDrift &&
+        changed.every(file => ownedRuntimePaths.has(file)))) {
+      throw new Error('Existing installation has managed-file or configuration drift; preserve it and reconcile manually');
+    }
+    // Explicit replacement accepts only the observed runtime bytes. It never
+    // bypasses configuration ownership or changes made during preparation.
+    const checkedReceipt = receipt && structuredClone(receipt);
+    if (discardRuntimeDrift && changed.length) {
+      for (const item of checkedReceipt.files) {
+        const file = path.join(runtime, item.name);
+        if (changed.includes(file)) {
+          if (!regular(file)) throw new Error('Missing owned runtime file; inspect before replacing drift');
+          item.after = hash(fs.readFileSync(file));
+        }
+      }
+    }
     privateDirectory(path.join(root, 'prometheus-browser-backups'));
+    if (operation === 'restore-previous') {
+      if (!receipt) throw new Error('No installed runtime receipt exists');
+      const checkpoint = readReceipt(path.join(receipt.backup, 'receipt.json'), root);
+      if (!checkpoint?.previous || checkpoint.backup !== receipt.backup ||
+          !isDeepStrictEqual(checkpoint.files, receipt.files) || !Array.isArray(checkpoint.writes)) {
+        throw new Error('No matching previous managed runtime checkpoint exists');
+      }
+      if (!checkpoint.previous.settings ||
+          !['opencode-browser-routing.mjs', 'opencode-browser-native.mjs'].every(name =>
+            checkpoint.previous.files.some(item => item.name === name))) {
+        throw new Error('Previous checkpoint predates managed role isolation; automatic downgrade refused');
+      }
+      const savedRuntime = path.join(receipt.backup, 'runtime');
+      safeRoot(savedRuntime);
+      for (const item of checkpoint.previous.files) {
+        if (!matches(path.join(savedRuntime, item.name), item.after)) throw new Error('Previous runtime checkpoint has changed');
+      }
+      const registryFile = path.join(root, 'prometheus-proxy-sessions', 'registry.json');
+      if (regular(registryFile)) {
+        const registry = JSON.parse(fs.readFileSync(registryFile, 'utf8'));
+        const bound = Object.values(registry.sessions || {}).some(record => Object.hasOwn(record, 'authGenerations'));
+        const compatible = fs.readFileSync(path.join(savedRuntime, 'opencode-browser-sessions.mjs'), 'utf8')
+          .includes('export const AUTH_GENERATION_BINDINGS_VERSION = 1;');
+        if (bound && !compatible) throw new Error('Previous runtime cannot read current authentication-generation bindings; state preserved');
+      }
+      const previous = structuredClone(checkpoint.previous);
+      const configSnapshot = snapshot(config.file);
+      let text = config.text;
+      for (const item of [...receipt.config.changes].reverse()) {
+        if (!previous.config.changes.some(other => isDeepStrictEqual(item.keys, other.keys))) text = set(text, item.keys, decoded(item.before));
+      }
+      for (const item of previous.config.changes) text = set(text, item.keys, decoded(item.after));
+      const writes = [{ file: config.file, before: { data: Buffer.from(text).toString('base64'), mode: configSnapshot.mode }, after: hash(config.text) }];
+      if (previous.config.after !== hash(text)) previous.config.after = null;
+      const settingsFile = path.join(root, 'prometheus-browser.json');
+      const settingsSnapshot = snapshot(settingsFile);
+      const settingsText = regular(settingsFile) ? fs.readFileSync(settingsFile, 'utf8') : '{}\n';
+      const previousSettings = set(settingsText, ['routing'], previous.settings ? 'managed' : decoded(receipt.settings?.originalRouting || { absent: true }));
+      if (previousSettings !== settingsText) writes.push({
+        file: settingsFile, before: { data: Buffer.from(previousSettings).toString('base64'), mode: settingsSnapshot?.mode ?? 0o600 }, after: hash(settingsText),
+      });
+      if (previous.settings && previous.settings.after !== hash(previousSettings)) previous.settings.after = null;
+      const selected = validateBrowserConfig(JSON.parse(previousSettings));
+      const entry = configValue(text).mcp?.servers?.[managed];
+      const environment = Object.fromEntries(Object.entries(entry?.environment || {}).map(([key, value]) =>
+        [key, value.replace(/\{env:([^}]+)\}/g, (_, name) => process.env[name] || '')]));
+      verify(savedRuntime, selected, environment);
+      if (drift(receipt, configAt(root), runtime).length ||
+          !isDeepStrictEqual(snapshot(config.file), configSnapshot) ||
+          !isDeepStrictEqual(snapshot(settingsFile), settingsSnapshot)) {
+        throw new Error('Concurrent installation change preserved');
+      }
+      atomic(pendingFile, JSON.stringify({ ...checkpoint, previous, writes }));
+      return { ...recover(pendingFile, receiptFile, root, runtime), operation, restoredPrevious: true };
+    }
     if (operation === 'rollback' || operation === 'remove') {
       if (!receipt) throw new Error('No migration receipt exists');
       const restored = restoreConfig(receipt, config, runtime);
+      if (restored) {
+        const original = configValue(restored.data.toString());
+        const launcher = original.mcp?.servers?.[legacy]?.command?.[1];
+        if (launcher && !regular(launcher)) {
+          if (operation === 'rollback') throw new Error('Original legacy launcher was removed; use restore-previous for managed update recovery');
+          restored.data = Buffer.from(set(restored.data.toString(), ['mcp', 'servers', legacy], undefined));
+        }
+      }
+      const restoredSettings = restoreRoutingSettings(receipt);
       const backup = path.join(root, 'prometheus-browser-backups', crypto.randomUUID());
       safeRoot(backup);
       fs.mkdirSync(backup, { mode: 0o700 });
       const pending = { ...receipt, backup, operation: 'remove', stage: path.join(root, `.prometheus-browser-stage-${path.basename(backup)}`), previous: receipt,
-        writes: [{ file: config.file, before: snapshot(config.file), after: restored ? hash(restored.data) : null }] };
+        writes: [{ file: config.file, before: snapshot(config.file), after: restored ? hash(restored.data) : null },
+          ...(restoredSettings === undefined ? [] : [{
+            file: receipt.settings.file, before: snapshot(receipt.settings.file),
+            after: restoredSettings ? hash(restoredSettings.data) : null,
+          }])] };
       atomic(pendingFile, JSON.stringify(pending));
       try {
         if (restored) atomic(config.file, restored.data, restored.mode);
         else fs.unlinkSync(config.file);
+        if (restoredSettings) atomic(receipt.settings.file, restoredSettings.data, restoredSettings.mode);
+        else if (restoredSettings === null) fs.unlinkSync(receipt.settings.file);
         fs.renameSync(runtime, path.join(backup, 'runtime'));
         fs.renameSync(receiptFile, path.join(backup, 'retired.json'));
         fs.renameSync(pendingFile, path.join(backup, 'receipt.json'));
@@ -348,11 +477,28 @@ export function profile(operation, { root, migrate = false, quiescent = false, p
     const configured = configuration(config, root, runtime, sourceRoot, receipt);
     const launchEnvironment = Object.fromEntries(Object.entries(configured.entry.environment).map(([key, value]) => [key, value.replace(/\{env:([^}]+)\}/g, (_, name) => process.env[name] || '')]));
     const environment = { ...process.env, ...launchEnvironment };
-    const settings = plans.find(x => x.file === path.join(root, 'prometheus-browser.json'));
-    const selected = settings ? validateBrowserConfig(JSON.parse(settings.data)) : browserConfigFromEnv(environment);
-    if (selected.executionMode === 'virtual-display' && process.platform !== 'linux') throw new Error('virtual-display execution requires Linux and Xvfb');
+    const settingsFile = path.join(root, 'prometheus-browser.json');
+    const settings = plans.find(x => x.file === settingsFile);
+    const sourceSettings = settings ? settings.data.toString() : regular(settingsFile) ? fs.readFileSync(settingsFile, 'utf8') : null;
+    const selectedSource = sourceSettings ? validateBrowserConfig(JSON.parse(sourceSettings)) : browserConfigFromEnv(environment);
+    const cleanLauncher = text => set(set(set(text, ['channel'], 'chromium'), ['executionMode'], 'headless'), ['cdpOptions'], undefined);
+    const settingsSourceText = sourceSettings || `${JSON.stringify(selectedSource, null, 2)}\n`;
+    const settingsText = set(cleanLauncherPreferences ? cleanLauncher(settingsSourceText) : settingsSourceText, ['routing'], 'managed');
+    const selected = validateBrowserConfig(JSON.parse(settingsText));
+    let settingsBefore = receipt?.settings ? receipt.settings.before : snapshot(settingsFile);
+    if (cleanLauncherPreferences && settingsBefore) {
+      settingsBefore = { ...settingsBefore, data: Buffer.from(cleanLauncher(Buffer.from(settingsBefore.data, 'base64').toString())).toString('base64') };
+    }
+    const settingsReceipt = {
+      file: settingsFile,
+      before: settingsBefore,
+      originalRouting: receipt?.settings?.originalRouting ?? encoded(sourceSettings ? JSON.parse(sourceSettings).routing : undefined),
+      after: receipt?.settings && hash(settingsSourceText) !== receipt.settings.after ? null : hash(settingsText),
+    };
+    if (settings) { settings.data = Buffer.from(settingsText); settings.userData = false; }
+    else if (!regular(settingsFile) || fs.readFileSync(settingsFile, 'utf8') !== settingsText) add(settingsFile, settingsText);
     const desired = inventory.map(name => ({ name, data: payload(sourceRoot, name) }));
-    if (receipt && desired.every(x => matches(path.join(runtime, x.name), hash(x.data))) && configured.text === config.text) {
+    if (receipt && !plans.length && desired.every(x => matches(path.join(runtime, x.name), hash(x.data))) && configured.text === config.text) {
       verify(runtime, selected, launchEnvironment);
       return { operation, unchanged: true };
     }
@@ -361,7 +507,7 @@ export function profile(operation, { root, migrate = false, quiescent = false, p
     safeRoot(backup);
     fs.mkdirSync(backup, { recursive: true, mode: 0o700 });
     const stage = path.join(root, `.prometheus-browser-stage-${path.basename(backup)}`);
-    const next = { version: 2, root, backup, files: desired.map(x => ({ name: x.name, after: hash(x.data) })), config: configured.record };
+    const next = { version: 2, root, backup, files: desired.map(x => ({ name: x.name, after: hash(x.data) })), config: configured.record, settings: settingsReceipt };
     const pending = { ...next, stage, previous: receipt, writes: plans.map(({ data, ...item }) => ({ ...item, after: hash(data) })) };
     atomic(pendingFile, JSON.stringify(pending));
     let publishing = false;
@@ -372,7 +518,7 @@ export function profile(operation, { root, migrate = false, quiescent = false, p
       catch { throw new Error('Browser dependency preparation failed; no cutover was published'); }
       verify(stage, selected, launchEnvironment);
       for (const item of plans) if (!isDeepStrictEqual(snapshot(item.file), item.before)) throw new Error(`Concurrent change preserved: ${item.file}`);
-      if (receipt && drift(receipt, configAt(root), runtime).length) throw new Error('Concurrent managed installation change preserved');
+      if (checkedReceipt && drift(checkedReceipt, configAt(root), runtime).length) throw new Error('Concurrent managed installation change preserved');
       if (!receipt && stat(runtime)) throw new Error('Concurrent unowned runtime directory preserved');
       publishing = true;
       if (stat(runtime)) fs.renameSync(runtime, path.join(backup, 'runtime'));
@@ -396,6 +542,11 @@ export function profile(operation, { root, migrate = false, quiescent = false, p
 }
 
 function payload(sourceRoot, name) {
+  if (name === 'package.json') {
+    const manifest = JSON.parse(fs.readFileSync(path.join(sourceRoot, name), 'utf8'));
+    manifest.exports = './opencode-browser-native.mjs';
+    return Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+  }
   return fs.readFileSync(path.join(sourceRoot, files.includes(name) ? 'scripts' : '', name));
 }
 
@@ -410,6 +561,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       }
       else if (args[i] === '--migrate') options.migrate = true;
       else if (args[i] === '--quiescent') options.quiescent = true;
+      else if (args[i] === '--discard-runtime-drift') options.discardRuntimeDrift = true;
+      else if (args[i] === '--clean-launcher-preferences') options.cleanLauncherPreferences = true;
       else throw new Error(`Unknown argument: ${args[i]}`);
     }
     console.log(JSON.stringify(profile(operation, options), null, 2));

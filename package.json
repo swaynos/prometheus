@@ -2,9 +2,11 @@
   "name": "prometheus-browser",
   "private": true,
   "type": "module",
+  "exports": "./scripts/opencode-browser-native.mjs",
   "engines": { "node": ">=22.22.2 <25" },
   "scripts": {
     "test": "node --test --test-concurrency=2 tests/integration/*.test.mjs",
+    "test:browser:native": "node --test --test-concurrency=1 tests/native/*.test.mjs",
     "test:controller": "npm --prefix packages/prometheus test",
     "test:controller:native": "npm --prefix packages/prometheus run test:native",
     "test:install": "npm --prefix packages/prometheus run test:install",

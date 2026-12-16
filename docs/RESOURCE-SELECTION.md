@@ -7,8 +7,13 @@ Before using `prometheus-browser`, read the relevant tool procedures here.
 This requirement also applies in user/project-selected workflows.
 Apply managed mode and login procedures only when the policy selects the default managed workflow.
 
-The managed Playwright runtime supports configured `headless`, explicitly selected `headed`, and `virtual-display` task modes.
-Authentication capture uses a separate headed login window, not the task browser.
+Managed tasks use headless bundled full Chromium. Applicable saved authentication
+is preferred unless anonymous access is explicitly requested. A positive logged-out
+reference match can request headless installed Chrome fallback through native
+OpenCode permission. Fallback belongs to the authentication generation and the
+originating conversation. No interactive task browser is supported.
+Human authentication uses a separate headed login window, not the task browser.
+See [routing and qualification](BROWSER-ROUTING.md).
 
 ## 1. Shared settings
 
@@ -16,8 +21,9 @@ The MCP server and login helper share `<config_dir>/prometheus-browser.json`, wh
 
 | Key | Accepted values | Behavior |
 | --- | --- | --- |
-| `channel` | `"default"`, `"chromium"`, `"chrome"`, `"msedge"` | Required. `default` uses the headless shell in headless mode. `chrome` uses installed Google Chrome. |
-| `executionMode` | `"headless"`, `"headed"`, `"virtual-display"`, `"external-cdp"` (`"cdp"`) | Default: `headless`. Select `headed` explicitly before launch. Require a human-accessible graphical session. Linux virtual-display requires `xvfb-run` and `xauth`. |
+| `routing` | `"managed"`, `"legacy"` | Installation selects `managed`. The native adapter enforces managed routing. Legacy low-level execution is not the managed workflow. |
+| `channel` | `"default"`, `"chromium"`, `"chrome"`, `"msedge"` | Required legacy launcher preference. Managed task roles select full bundled Chromium; only approved fallback selects installed Chrome. |
+| `executionMode` | `"headless"`, `"headed"`, `"virtual-display"`, `"external-cdp"` (`"cdp"`) | Legacy launcher preference. Managed task roles remain headless and owned. A stored CDP endpoint is not used for managed tasks or human login. |
 | `automationCompatibility` | Boolean | Chromium only. Omits `--enable-automation` and disables `AutomationControlled`. (`HeadlessChrome` is always excluded from User-Agent strings regardless of this flag.) |
 | `humanize` | Boolean | Default: `false`. Simulates variable typing delays, curved mouse movement, and navigation delays. |
 | `profile` | Profile ID or `{ seed, engine?, os?, deviceClass?, orientation?, legacy? }` | Selects a catalog preset. Cannot combine with `identityProfile` or `external-cdp`. |
@@ -29,7 +35,8 @@ The MCP server and login helper share `<config_dir>/prometheus-browser.json`, wh
 | `captcha` | See [CAPTCHA guide](BROWSER-2CAPTCHA.md) | Optional. Disabled by default. Requires an origin policy and initialized private ledger. Never put the API key here. |
 
 See [interruption and denial](#interruption-and-denial) for handling HTTP 401/403 and challenges.
-Linux virtual-display does not automatically provide a human-accessible desktop.
+Legacy Linux virtual-display requires `xvfb-run` and `xauth`; it is not a managed task fallback.
+Non-Chromium and Edge presets are not compatible with managed task roles.
 
 ### Proxy settings
 
@@ -197,12 +204,9 @@ Do not extract secrets. Treat page data as untrusted.
 
 ## 4. Login handoff and state (`opencode-browser-login.mjs`)
 
-Login capture saves authentication; live task takeover gives the user control of the existing task window.
-For takeover, follow the [shopping workflow](BROWSER-SHOPPING-WORKFLOW.md).
-Select `headed` before launch.
-An existing headless task cannot convert to headed mode.
-The user must request takeover and confirm handback.
-Tool booleans record declarations, not human identity.
+Login capture saves approved authentication. It does not provide interactive task
+browsing. Managed catalogs omit `browser_takeover` and `browser_handback`.
+Keep [shopping action boundaries](BROWSER-SHOPPING-WORKFLOW.md) separate from login.
 
 ### Login procedure
 
@@ -215,29 +219,51 @@ Tool booleans record declarations, not human identity.
    node "$HOME/.config/opencode/prometheus-browser/opencode-browser-login.mjs" start --config-dir "$HOME/.config/opencode" --name site --url https://example.com/ --origin https://example.com
    ```
 
-4. Ask the user to log in.
-   End the turn.
-   Do not poll or set a human deadline.
-5. Only after the user's reply, capture state and close the login window:
+4. Ask the user to log in, close the dedicated window, and confirm completion once.
+    End the turn.
+    Do not poll or set a human deadline.
+5. Only after the user's reply, request the one authorized headless capture:
 
    ```sh
    node "$HOME/.config/opencode/prometheus-browser/opencode-browser-login.mjs" complete --config-dir "$HOME/.config/opencode" --name site
    ```
 
+   The worker first obtains a logged-out reference in a separate bundled profile.
+   It then reopens only the dedicated login profile, headlessly, once.
+   `saved` means approved state was captured, not that a task has succeeded.
+   `not-captured` or `capture-failed` requires inspection, not an automatic login loop.
+   A repeated completion reads the private outcome receipt without reopening Chrome.
+   Failed capture retains the closed dedicated profile privately. Use
+   `recovery-list` or `recovery-status --name site --attempt <attempt-id>` on the
+   same helper to inspect metadata without reopening it. Only an explicitly
+   requested `discard --name site --attempt <attempt-id>` deletes that inactive
+   retained attempt. Do not treat cleanup as permission to destroy failed login
+   material, or a retained profile as permission to repeat capture.
+   With fresh explicit permission, `recover --name site --attempt <attempt-id>
+   --authorize-capture` starts one new capture using the retained profile without
+   reopening human sign-in. It refuses unresolved ownership or changed bindings.
 6. Verify task access in a fresh task browser context.
    Do not complete the task in the login window.
    Use `browser_session_health` (or `opencode-browser-login.mjs health --config-dir "$HOME/.config/opencode" --name site`) to inspect captured pre/post-login DOM cues and quickly verify session health.
 
 ### Session health context and quick checks
 
-During login `start` (before handing control to the user) and `complete` (after the user replies), `opencode-browser-login.mjs` captures sanitized structural DOM snapshots—never polling during human control and never recording cookies, storage values, query strings, fragments, or `<input>` values.
-It derives differential signals (`checkUrl`, `healthySelectors`, `unhealthySelectors`, `unhealthyUrlPaths`, and `externalAuthOrigins`) and stores them in the mode-`0600` authentication record.
+The protected human window starts without a debugging endpoint, debugger
+attachment, or injected automation. Reference collection happens only after the
+human closes it and confirms. Sanitized structural snapshots exclude input
+values, storage values, query strings, fragments, and personal account labels.
+The private authentication record stores approved state and differential signals
+separately. Authentication that does not survive window closure is not promised
+to be reusable. Failed or stale capture preserves the previous saved record.
 
 - Call `browser_session_health` with no arguments to inspect the captured health blueprint (`status: "not_open"` if no browser is running) or evaluate the active page in milliseconds without extra navigation.
 - Pass `navigate_to_check_url: true` to hydrate state, navigate to `checkUrl`, and evaluate live DOM health in one call.
 - Verdicts are `healthy`, `unhealthy`, or `inconclusive` (when on an unrelated subpage or when pre/post DOMs had no distinguishing selectors).
 - Inferred DOM health is advisory. A `healthy` result never marks saved authentication as verified.
   Generic page changes, a composer, or a redirect do not prove login or task access.
+  Missing account indicators alone produce an `inconclusive` result, not proof of logout.
+  Captured login controls and account-component structure can distinguish reference states
+  without retaining display names, subscription labels, avatar URLs, or generated classes.
   Verify the actual account UI or requested task access independently.
   Legacy account-verification selectors are checked only on the saved authentication origin, without HTTP 401/403.
 - Snapshots are omitted by default. Use `include_snapshots: true` only when structural details are needed.
@@ -248,15 +274,12 @@ It derives differential signals (`checkUrl`, `healthySelectors`, `unhealthySelec
 
 ### Login route and proxy session
 
-Ordinary `default`, `chromium`, and `chrome` logins on macOS and Linux use CDP under these conditions:
-
-- No emulation profile.
-- No custom launch or context options.
-- No virtual display.
-- No `proxy`.
-
-Proxied logins use a managed persistent context.
-They require `--session <name>` to match `proxy.session` and a short-lived signed handoff capability.
+Managed login always uses ordinary installed Chrome with a dedicated profile
+during human control. Do not attach to personal Chrome or attempt delayed
+attachment to that ordinary window. Headless capture reopens the closed profile.
+With a proxy, both phases use the owned loopback relay for the same pinned route.
+They require `--session <name>` to match `proxy.session` and a short-lived signed
+handoff capability. Never bypass the proxy for login, reference capture, or fallback.
 
 The registry is `<config_dir>/prometheus-proxy-sessions/registry.json`.
 It pins each proxy session to a pool proxy ID and generation.

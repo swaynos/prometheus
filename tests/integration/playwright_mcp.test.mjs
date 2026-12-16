@@ -761,16 +761,16 @@ test("browser_session_health inspects blueprints before launch and evaluates hea
     assert.equal(subCheck.after, undefined);
     assert.doesNotMatch(JSON.stringify(subCheck), /alice|a1b2c3/);
 
-    // 4. Expired session on checkUrl reports unhealthy and keeps hydratedAuthentication false
+    // 4. No captured logged-out signal: missing account DOM alone is inconclusive.
     const expiredNav = await expiredClient.call("browser_navigate", { url: `${base}/` });
     assert.equal(expiredNav.isError, undefined, expiredClient.textOf(expiredNav));
-    assert.match(expiredClient.textOf(expiredNav), /session health warning: unhealthy/);
+    assert.match(expiredClient.textOf(expiredNav), /session health inconclusive/);
     const expiredCheck = JSON.parse(expiredClient.textOf(await expiredClient.call("browser_session_health", {})));
-    assert.equal(expiredCheck.status, "unhealthy");
+    assert.equal(expiredCheck.status, "inconclusive");
     const expiredStatus = JSON.parse(expiredClient.textOf(await expiredClient.call("browser_status")));
     assert.equal(expiredStatus.hydratedAuthentication, false);
     assert.equal(expiredStatus.authenticationVerification, "pending");
-    assert.equal(expiredStatus.sessionHealth.status, "unhealthy");
+    assert.equal(expiredStatus.sessionHealth.status, "inconclusive");
   } finally {
     try { await closeFixture(httpServer, healthyClient, expiredClient); } finally {
       await rm(root, { recursive: true, force: true });

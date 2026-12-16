@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
+import { classifyRestoration } from "../../scripts/opencode-browser-routing.mjs";
 import {
   buildHealthContext,
   captureLoginSnapshot,
@@ -241,7 +242,7 @@ test("classifyLiveHealth distinguishes healthy, unhealthy, and inconclusive stat
   assert.equal(classifyLiveHealth({
     health,
     live: { url: "https://app.example/dashboard", origin: "https://app.example", pathname: "/dashboard", httpStatus: 200, hasAuthForm: false, matchedHealthySelectors: [], matchedUnhealthySelectors: [] },
-  }).status, "unhealthy");
+  }).status, "inconclusive");
 
   assert.equal(classifyLiveHealth({
     health,
@@ -268,4 +269,38 @@ test("classifyLiveHealth distinguishes healthy, unhealthy, and inconclusive stat
     health: noSignals,
     live: { url: "https://app.example/", origin: "https://app.example", pathname: "/", httpStatus: 200, hasAuthForm: false, matchedHealthySelectors: [], matchedUnhealthySelectors: [] },
   }).status, "inconclusive");
+});
+
+test("nested ChatGPT-style account and login spans survive class and personal-value changes", async () => {
+  const browser = await chromium.launch({ channel: "chromium", headless: true });
+  try {
+    const context = await browser.newContext();
+    const loggedOut = '<span class="generated-a">Log in</span>';
+    const account = (name, tier) => `<div><div><span><span><img alt="" draggable="false" width="24" height="24"></span></span><div><div><div><span><span>${name}</span></span></div></div><div><div><span><span>${tier}</span></span></div></div></div></div></div>`;
+    let body = loggedOut;
+    await context.route("https://chat.example/**", route => route.fulfill({ contentType: "text/html", body }));
+    const page = await context.newPage();
+    await page.goto("https://chat.example/");
+    const before = await captureLoginSnapshot(page, ["https://chat.example"]);
+    body = account("bendythepirate", "Pro");
+    await page.reload();
+    const after = await captureLoginSnapshot(page, ["https://chat.example"]);
+    const health = buildHealthContext({ before, after, origins: ["https://chat.example"] });
+    assert.deepEqual(health.signals.healthyComponents, ["account-avatar-summary"]);
+    assert.deepEqual(health.signals.unhealthyComponents, ["login-control"]);
+    assert.doesNotMatch(JSON.stringify(health), /bendythepirate|generated-a|"Pro"/);
+    const check = async () => classifyRestoration({
+      health, live: (await evaluatePageHealth(page, health, { httpStatus: 200, approvedOrigins: ["https://chat.example"] })).live,
+    }).state;
+    assert.equal(await check(), "authenticated");
+    body = account("a-different-display-name", "Plus").replaceAll("<div>", '<div class="new-generated-css">');
+    await page.reload();
+    assert.equal(await check(), "authenticated");
+    body = '<span class="entirely-new-classes">Log in</span>';
+    await page.reload();
+    assert.equal(await check(), "unauthenticated");
+    body = '<main><p>Loading a new layout</p></main>';
+    await page.reload();
+    assert.equal(await check(), "inconclusive");
+  } finally { await browser.close(); }
 });

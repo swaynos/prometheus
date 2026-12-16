@@ -74,6 +74,40 @@ test("saveState writes a mode-0600 record and readRecord round-trips", () => {
   assert.deepEqual(rec.verification, { selector: "#account-menu" });
 });
 
+test("authentication replacement changes generation and stale writers cannot publish", () => {
+  const configDir = tmpConfig();
+  const input = { configDir, name: "generation", origins: ["https://example.com"], storageState: sampleState };
+  saveState({ ...input, expectedGeneration: null });
+  const first = readRecord(configDir, input.name).generation;
+  assert.match(first, /^[a-f0-9-]{36}$/);
+  assert.equal(loadStateForOrigin({ configDir, name: input.name, origin: input.origins[0] }).generation, first);
+  assert.equal(statMetadata(configDir, input.name).generation, first);
+  saveState({ ...input, expectedGeneration: first });
+  const second = readRecord(configDir, input.name).generation;
+  assert.notEqual(second, first);
+  assert.throws(() => saveState({ ...input, expectedGeneration: first }), /generation changed/);
+  assert.equal(readRecord(configDir, input.name).generation, second);
+  assert.equal(fs.existsSync(path.join(sessionsDir(configDir), `${input.name}.json.lock`)), false);
+});
+
+test("legacy generation is stable without rewriting authentication and rejects concurrent writers", () => {
+  const configDir = tmpConfig();
+  const input = { configDir, name: "legacy", origins: ["https://example.com"], storageState: sampleState };
+  const file = saveState(input);
+  const old = JSON.parse(fs.readFileSync(file, "utf8"));
+  delete old.generation;
+  fs.writeFileSync(file, JSON.stringify(old));
+  const bytes = fs.readFileSync(file);
+  const first = readRecord(configDir, input.name).generation;
+  assert.match(first, /^legacy-[a-f0-9]{64}$/);
+  assert.equal(readRecord(configDir, input.name).generation, first);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  fs.writeFileSync(`${file}.lock`, "", { mode: 0o600 });
+  assert.throws(() => saveState(input), /being updated/);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  fs.unlinkSync(`${file}.lock`);
+});
+
 test("loadStateForOrigin releases state only for an approved origin", () => {
   const configDir = tmpConfig();
   saveState({

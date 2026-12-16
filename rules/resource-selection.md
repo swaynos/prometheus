@@ -1,6 +1,6 @@
 # Resource Selection
 
-Unless a workflow is specified, prefer local context, direct pages/APIs, text-only search, then browser automation.
+Prefer local context, direct pages/APIs, text-only search, then browser automation unless directed otherwise.
 
 ## Browser workflow
 
@@ -9,9 +9,11 @@ Select backend, mode, authentication, and recording in this order:
 2. Project-local browser instructions.
 3. Managed `prometheus-browser` defaults.
 
-This delegates workflow choices, not higher-priority instructions or the shared safeguards below. User/project workflows may share a headed task window. State the selected backend, mode, and session; do not silently switch workflows. Report unavailable capabilities rather than treating defaults as a ban. Tool availability alone selects neither a workflow nor recording.
+Workflow choices never override safeguards. Announce backend, mode, and session changes. Tools select neither workflow nor recording.
 
-When using `prometheus-browser`, read `../docs/RESOURCE-SELECTION.md` relative to this rule before browser actions. Follow its relevant tool procedures even in user/project-selected workflows. Apply its managed mode and login procedures only when using the default managed workflow.
+Managed tasks use headless bundled full Chromium, preferring saved authentication unless anonymous access is requested. Infer login from task and site. Only positive logged-out evidence requests native-consented Chrome fallback; `--auto` never overrides denials. Interactive tasks are unsupported. Human login uses dedicated ordinary Chrome without debugging. After window closure and one confirmation, capture headlessly and verify restored access.
+
+Before `prometheus-browser` actions, read `../docs/RESOURCE-SELECTION.md` relative to this rule. Its tool procedures apply in all workflows; its managed mode and login procedures apply only to the default managed workflow.
 
 ## Shared safeguards
 
