@@ -95,8 +95,19 @@ test("rewritten procedures retain paid authorization, unknown outcomes, and huma
     "a retry requires a new explicit decision and authorization",
     "managed interactive task browsing is unsupported",
     "without prior debugging",
-    "close that window and confirm once",
+    "leave that window open and confirm once",
     "do not promise a cart handoff",
     "no real storefront cart or checkout has been qualified",
   ]) assert.ok(shopping.includes(clause), `missing shopping restriction: ${clause}`);
+});
+
+test("normal login documentation preserves live native-consent handoff and verified publication", async () => {
+  const reference = await load("docs/RESOURCE-SELECTION.md");
+  const routing = await load("docs/BROWSER-ROUTING.md");
+  assert.match(reference, /leave the dedicated window open/);
+  assert.match(reference, /chrome:\/\/inspect\/#remote-debugging/);
+  assert.match(reference, /without another conversation reply/);
+  assert.match(reference, /fresh headless browser verifies the same account/);
+  assert.match(routing, /only verified candidates can replace saved authentication/);
+  assert.doesNotMatch(reference, /ask the user to log in, close|do not attach.*delayed/);
 });

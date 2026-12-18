@@ -10,9 +10,29 @@ import { promptText } from "../../packages/prometheus/test/native/helpers.mjs";
 import { managedFixture, managedServer } from "../integration/managed_fixture.mjs";
 import { FALLBACK_PERMISSION } from "../../scripts/opencode-browser-authority.mjs";
 import { profile } from "../../scripts/browser-profile.mjs";
+import net from "node:net";
+import { randomUUID } from "node:crypto";
+import { loginSocket, writeProtectedResult } from "../../scripts/opencode-browser-login.mjs";
+import { writeLoginAttempt, listLoginAttempts, readLoginAttempt } from "../../scripts/opencode-browser-login-recovery.mjs";
 
 const exec = promisify(execFile);
 const callName = suffix => `prometheus-browser_browser_${suffix}`;
+function pluginFailure(h, native) {
+  const logs = [];
+  const visit = directory => {
+    for (const name of fs.readdirSync(directory)) {
+      const file = path.join(directory, name), stat = fs.lstatSync(file);
+      if (stat.isDirectory()) visit(file);
+      else if (stat.isFile() && name.endsWith(".log")) {
+        const text = fs.readFileSync(file, "utf8");
+        const lines = text.split("\n").filter(line => /plugin|error|ENOENT|SyntaxError|Cannot|ReferenceError|TypeError/i.test(line));
+        logs.push(lines.slice(-12).join("\n"));
+      }
+    }
+  };
+  visit(h.home);
+  return JSON.stringify(native) + "\n" + logs.join("\n").slice(-12000);
+}
 function browsersRoot() {
   let current = chromium.executablePath();
   while (current !== path.dirname(current)) {
@@ -22,9 +42,9 @@ function browsersRoot() {
   throw new Error("fixture bundled browser root not found");
 }
 
-async function setup(t, fixture, { installed = false } = {}) {
+async function setup(t, fixture, { installed = false, handler } = {}) {
   const steps = new Map();
-  const h = await isolated(t, { handler: input => {
+  const h = await isolated(t, { handler: handler || (input => {
     const conversation = ["Fallback route A again", "Fallback route B", "Authenticated route B", "Denied fallback route B"]
       .find(marker => promptText(input).includes(marker)) || "route-a";
     const step = steps.get(conversation) || 0;
@@ -33,7 +53,7 @@ async function setup(t, fixture, { installed = false } = {}) {
     if (step === 1) return tool(input, callName("status"), {});
     if (step === 2) return tool(input, callName("snapshot"), {});
     return { text: "Browser route qualification complete." };
-  } });
+  }) });
   const plugin = installed ? path.join(h.config, "prometheus-browser") : path.join(h.base, "browser-native-adapter");
   if (installed) {
     fs.copyFileSync(path.join(fixture.root, "prometheus-browser.json"), path.join(h.config, "prometheus-browser.json"));
@@ -56,7 +76,7 @@ async function setup(t, fixture, { installed = false } = {}) {
     await h.request("/api/location/reload", {});
     await until(async () => {
       const native = (await h.request("/api/plugin")).data.find(item => item.id === "prometheus-browser-native" || item.source?.path === plugin);
-      if (native?.state.status === "failed") assert.fail(JSON.stringify(native));
+      if (native?.state.status === "failed") assert.fail(pluginFailure(h, native));
       return native?.state.status === "active";
     }, 20000);
     return { ...h, installedRuntime: plugin };
@@ -65,7 +85,7 @@ async function setup(t, fixture, { installed = false } = {}) {
   fs.writeFileSync(path.join(plugin, "package.json"), JSON.stringify({ name: "browser-native-adapter", type: "module", exports: "./index.mjs" }));
   const environment = { ...fixture.environment, PLAYWRIGHT_BROWSERS_PATH: browsersRoot() };
   fs.writeFileSync(path.join(plugin, "index.mjs"), `
-import {setupBrowserNative} from ${JSON.stringify(new URL("../../scripts/opencode-browser-native.mjs", import.meta.url).href)};
+ import {setupBrowserNative} from ${JSON.stringify(new URL("../../scripts/opencode-browser-native.mjs", import.meta.url).href)};
 export default {id:'prometheus-browser-native',setup:ctx=>setupBrowserNative(ctx,{
   configDir:${JSON.stringify(fixture.root)},server:${JSON.stringify(managedServer)},environment:${JSON.stringify(environment)},nodeExecutable:${JSON.stringify(process.execPath)}
 })};`);
@@ -82,7 +102,7 @@ export default {id:'prometheus-browser-native',setup:ctx=>setupBrowserNative(ctx
   await until(async () => {
     const plugins = (await h.request("/api/plugin")).data;
     const native = plugins.find(item => item.id === "prometheus-browser-native" || item.source?.path === plugin);
-    if (native?.state.status === "failed") assert.fail(JSON.stringify(native));
+    if (native?.state.status === "failed") assert.fail(pluginFailure(h, native));
     return native?.state.status === "active";
   });
   return h;
@@ -113,6 +133,97 @@ test("real native adapter drives anonymous and authenticated MCP routes in separ
   assert.match(JSON.stringify(authenticated), /authenticated-task/);
   assert.match(JSON.stringify(authenticated), /Private task evidence/);
   t.diagnostic("Real OpenCode native tools used separate private MCP workers; full Chromium completed anonymous and private reads.");
+});
+
+test("actual native login tool scopes candidate fallback and never exposes private coordination", { timeout: 60000 }, async t => {
+  const fixture = await managedFixture(t);
+  const called = new Set();
+  const h = await setup(t, fixture, { handler: input => {
+    const text = promptText(input);
+    const key = text.includes("Final receipt") ? "final" : text.includes("Sibling") ? "sibling" : "owner";
+    if (!called.has(key)) { called.add(key); return tool(input, callName("login"), { action: "status", name: "site" }); }
+    return { text: "Native candidate permission checked." };
+  } });
+  const a = await h.create();
+  const attempt = randomUUID(), capability = randomUUID();
+  writeLoginAttempt(fixture.root, attempt, { name: "site", status: "handoff-running", ownership: "active",
+    captureConsumed: true, nativeSessionID: a.id, nativeCapability: capability });
+  writeProtectedResult(fixture.root, "site", { name: "site", attempt, status: "handoff-running" });
+  const scope = { sessionID: a.id, record: "site", generation: randomUUID(), origin: fixture.origin,
+    proxySession: null, proxyGeneration: null };
+  let admissions = 0;
+  const server = net.createServer(socket => {
+    let data = "";
+    socket.on("data", chunk => {
+      data += chunk;
+      if (!data.includes("\n")) return;
+      const input = JSON.parse(data);
+      if (input.action.startsWith("native-")) {
+        assert.equal(input.sessionID, a.id);
+        assert.equal(input.capability, capability);
+      }
+      if (input.action === "native-fallback") admissions++;
+      socket.end(JSON.stringify({ status: "handoff-running",
+        ...(input.action === "native-pending" ? { _meta: { scope } } : {}) }));
+    });
+  });
+  await new Promise(resolve => server.listen(loginSocket(fixture.root, "site"), resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await h.request(`/api/session/${a.id}/prompt`, { text: "Check owned candidate authentication." });
+  const pending = await until(async () => (await h.request(`/api/session/${a.id}/permission`)).data
+    .find(entry => entry.action === FALLBACK_PERMISSION), 20000);
+  assert.equal(admissions, 0);
+  await h.request(`/api/session/${a.id}/permission/${pending.id}/reply`, { decision: "once" });
+  await h.wait(a.id);
+  assert.equal(admissions, 1);
+  const parts = await toolParts(h, a);
+  assert.ok(parts.some(part => part.state.status === "completed"), JSON.stringify(parts));
+  assert.doesNotMatch(JSON.stringify(parts), new RegExp(capability));
+  assert.doesNotMatch(JSON.stringify(parts), /_meta/);
+  const b = await h.create();
+  await h.request(`/api/session/${b.id}/prompt`, { text: "Sibling conversation must not control the login attempt." });
+  await h.wait(b.id);
+  const sibling = await toolParts(h, b);
+  assert.ok(sibling.some(part => part.state.status === "error"), JSON.stringify(sibling));
+  assert.equal(admissions, 1);
+  assert.deepEqual((await h.request(`/api/session/${b.id}/permission`)).data, []);
+  writeProtectedResult(fixture.root, "site", { name: "site", attempt, status: "verified", cleanupComplete: true,
+    authentication: "verified", statePublished: true });
+  await new Promise(resolve => server.close(resolve));
+  await h.request(`/api/session/${a.id}/prompt`, { text: "Final receipt remains inspectable after worker exit." });
+  await h.wait(a.id);
+  const final = await toolParts(h, a);
+  assert.match(JSON.stringify(final), /verified/);
+  assert.doesNotMatch(JSON.stringify(final), new RegExp(capability));
+  t.diagnostic("Actual OpenCode login tool requested candidate-scoped native permission before admission; private worker capability was not exposed.");
+});
+
+test("actual native login start runs the Node helper and stops unsupported preparation before human work", { timeout: 60000 }, async t => {
+  const fixture = await managedFixture(t);
+  let called = false;
+  const h = await setup(t, fixture, { handler: input => {
+    if (!called) {
+      called = true;
+      return tool(input, callName("login"), { action: "start", name: "unsupported",
+        url: "https://unsupported.example/", origins: ["https://unsupported.example"] });
+    }
+    return { text: "Unsupported preparation stopped safely." };
+  } });
+  const session = await h.create();
+  await h.request(`/api/session/${session.id}/prompt`, { text: "Qualify unsupported preparation in an isolated fixture. Do not open a real login." });
+  await h.wait(session.id);
+  const parts = await toolParts(h, session);
+  assert.ok(parts.some(part => part.state.status === "error"), JSON.stringify(parts));
+  const attempts = listLoginAttempts(fixture.root, "unsupported");
+  assert.equal(attempts.length, 1, JSON.stringify(parts));
+  const journal = readLoginAttempt(fixture.root, attempts[0].attempt);
+  assert.equal(journal.handoffVersion, 2, "actual Node helper, not the compiled OpenCode executable, initialized the attempt");
+  assert.equal(journal.nativeSessionID, session.id);
+  assert.equal(journal.cleanupComplete, true);
+  assert.equal(journal.captureConsumed, false);
+  assert.equal(journal.browserPID, undefined);
+  assert.doesNotMatch(JSON.stringify(parts), new RegExp(journal.nativeCapability));
+  t.diagnostic("Actual OpenCode native start dispatched the protected Node helper; unsupported preparation stopped before a human browser or capture.");
 });
 
 test("real native adapter gates installed headless Chrome fallback with consent", {

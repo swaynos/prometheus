@@ -219,42 +219,63 @@ Keep [shopping action boundaries](BROWSER-SHOPPING-WORKFLOW.md) separate from lo
    node "$HOME/.config/opencode/prometheus-browser/opencode-browser-login.mjs" start --config-dir "$HOME/.config/opencode" --name site --url https://example.com/ --origin https://example.com
    ```
 
-4. Ask the user to log in, close the dedicated window, and confirm completion once.
+4. Ask the user to log in, **leave the dedicated window open**, and confirm completion once.
     End the turn.
     Do not poll or set a human deadline.
-5. Only after the user's reply, request the one authorized headless capture:
+5. Only after the user's reply, start the one authorized live handoff:
 
    ```sh
    node "$HOME/.config/opencode/prometheus-browser/opencode-browser-login.mjs" complete --config-dir "$HOME/.config/opencode" --name site
    ```
 
-   The worker first obtains a logged-out reference in a separate bundled profile.
-   It then reopens only the dedicated login profile, headlessly, once.
-   `saved` means approved state was captured, not that a task has succeeded.
-   `not-captured` or `capture-failed` requires inspection, not an automatic login loop.
-   A repeated completion reads the private outcome receipt without reopening Chrome.
-   Failed capture retains the closed dedicated profile privately. Use
+    Prefer native `browser_login` with `action: "start"`, then `action: "complete"`
+    after the user's one confirmation. The native adapter coordinates candidate
+    fallback through the originating conversation. CLI `complete` starts the
+    same durable handoff and returns promptly; `pending` inspects it without
+    repeating capture. CLI cannot grant fallback.
+
+    The worker collects the logged-out reference **before** opening Chrome.
+    A denial stops preparation before requesting human sign-in. After handback,
+    it opens `chrome://inspect/#remote-debugging` in the exact dedicated process.
+    Ask the human to enable debugging and approve Chrome's native connection
+    request, without another conversation reply. Never operate those controls.
+    OpenCode `--auto` does not replace Chrome's approval.
+
+    The worker connects without restarting Chrome or reloading the original
+    document. It captures a private candidate and disconnects, leaving Chrome
+    open while a fresh headless browser verifies the same account. `verified`
+    means restoration passed and verified authentication was published.
+    Current trusted account checks cover ChatGPT and Roblox. Unsupported checks
+    stop safely. Native settings-tab delivery is qualified on macOS only.
+
+    Failure preserves the original active browser, candidate, previous saved
+    authentication, and proxy ownership. Do not automatically retry, close
+    Chrome, or start another sign-in. Repeating completion inspects the same
+    operation. Use
    `recovery-list` or `recovery-status --name site --attempt <attempt-id>` on the
-   same helper to inspect metadata without reopening it. Only an explicitly
+    same helper to inspect metadata without reopening or attaching to it. Only an explicitly
    requested `discard --name site --attempt <attempt-id>` deletes that inactive
    retained attempt. Do not treat cleanup as permission to destroy failed login
    material, or a retained profile as permission to repeat capture.
    With fresh explicit permission, `recover --name site --attempt <attempt-id>
    --authorize-capture` starts one new capture using the retained profile without
    reopening human sign-in. It refuses unresolved ownership or changed bindings.
-6. Verify task access in a fresh task browser context.
+6. After `verified`, verify task access in a fresh task browser context.
    Do not complete the task in the login window.
    Use `browser_session_health` (or `opencode-browser-login.mjs health --config-dir "$HOME/.config/opencode" --name site`) to inspect captured pre/post-login DOM cues and quickly verify session health.
 
 ### Session health context and quick checks
 
 The protected human window starts without a debugging endpoint, debugger
-attachment, or injected automation. Reference collection happens only after the
-human closes it and confirms. Sanitized structural snapshots exclude input
+attachment, or injected automation. Reference collection happens before human
+login. Live capture requires handback and native Chrome approval.
+Sanitized structural snapshots exclude input
 values, storage values, query strings, fragments, and personal account labels.
 The private authentication record stores approved state and differential signals
-separately. Authentication that does not survive window closure is not promised
-to be reusable. Failed or stale capture preserves the previous saved record.
+separately. Independent restoration must pass before publication. Failed or
+stale capture preserves the previous saved record and original browser.
+Retained closed-profile recovery remains separately authorized and does not
+guarantee that authentication survived a previous shutdown.
 
 - Call `browser_session_health` with no arguments to inspect the captured health blueprint (`status: "not_open"` if no browser is running) or evaluate the active page in milliseconds without extra navigation.
 - Pass `navigate_to_check_url: true` to hydrate state, navigate to `checkUrl`, and evaluate live DOM health in one call.
@@ -275,8 +296,8 @@ to be reusable. Failed or stale capture preserves the previous saved record.
 ### Login route and proxy session
 
 Managed login always uses ordinary installed Chrome with a dedicated profile
-during human control. Do not attach to personal Chrome or attempt delayed
-attachment to that ordinary window. Headless capture reopens the closed profile.
+during human control. Never attach to personal Chrome. Post-login attachment
+targets only the owned dedicated process, after native human approval.
 With a proxy, both phases use the owned loopback relay for the same pinned route.
 They require `--session <name>` to match `proxy.session` and a short-lived signed
 handoff capability. Never bypass the proxy for login, reference capture, or fallback.

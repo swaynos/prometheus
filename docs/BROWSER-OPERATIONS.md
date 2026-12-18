@@ -207,13 +207,21 @@ Reopening `main` retains its proxy and generation.
    Follow the [login handoff procedure](RESOURCE-SELECTION.md).
    The helper creates a private signed handoff.
    Do not print or manually share it.
-4. Only after the user's reply, capture state and close the window:
+4. Only after the user's one completion reply, begin the live debugging handoff.
+   Keep the dedicated window open. The human enables remote debugging and
+   approves Chrome's native connection request. Prefer native `browser_login`
+   so candidate fallback can use the originating conversation's permission.
+   The CLI equivalent starts the same durable operation:
 
    ```sh
    node "$PROMETHEUS_CONFIG_DIR/prometheus-browser/opencode-browser-login.mjs" complete --config-dir "$PROMETHEUS_CONFIG_DIR" --name store-login
    ```
 
-5. Verify task access in a fresh task context.
+   CLI `pending` reports progress without repeating capture. It cannot grant
+   installed-Chrome fallback. Native completion observes result events and
+   requests fallback only on positive logged-out evidence.
+
+5. Wait for `verified`, then verify task access in a fresh task context.
    Saved state alone does not prove access.
    Inspect captured pre/post-login health signals with:
 
@@ -223,7 +231,7 @@ Reopening `main` retains its proxy and generation.
 
    In an MCP session, call `browser_session_health` (optionally with `navigate_to_check_url: true`) for a quick live check.
 
-Successful capture binds `store-login` to the session generation.
+Successful independent verification and publication bind `store-login` to the session generation.
 Alternatively, explicitly bind an existing approved record:
 
 ```sh

@@ -105,6 +105,9 @@ function normaliseVerification(verification) {
     throw new BrowserStateError("verification must be an object");
   }
   if (verification.method === "user-confirmed") return { method: "user-confirmed" };
+  if (verification.method === "independent-restoration" && ["chrome", "chromium"].includes(verification.distribution)) {
+    return { method: "independent-restoration", distribution: verification.distribution };
+  }
   const selector = typeof verification.selector === "string" ? verification.selector.trim() : "";
   if (!selector) throw new BrowserStateError("verification selector is required");
   if (selector.length > 1000) throw new BrowserStateError("verification selector is too long");
@@ -123,8 +126,10 @@ export function stageState(options) {
   return saveState({ ...options, staged: true });
 }
 
-export function saveState({ configDir, name, origins, storageState, sessionStorage, verification, health, expectedGeneration, staged = false }) {
+export function saveState({ configDir, name, origins, storageState, sessionStorage, verification, health, expectedGeneration, staged = false, generation }) {
   assertValidName(name);
+  if (generation !== undefined && (typeof generation !== "string" ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(generation))) throw new BrowserStateError("invalid staged authentication generation");
   const normOrigins = normaliseOrigins(origins);
   if (!storageState || typeof storageState !== "object") throw new BrowserStateError("storageState object is required");
   ensureSessionsDir(configDir);
@@ -159,7 +164,7 @@ export function saveState({ configDir, name, origins, storageState, sessionStora
     const record = {
       schemaVersion: STATE_SCHEMA_VERSION,
       name,
-      generation: randomUUID(),
+      generation: generation ?? randomUUID(),
       origins: normOrigins,
       capturedAt: new Date().toISOString(),
       storageState: filtered.storageState,
@@ -341,7 +346,9 @@ function main(argv) {
   }
 }
 
-if (process.argv[1] && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1])) {
+let isMainModule = false;
+try { isMainModule = Boolean(process.argv[1]) && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]); } catch {}
+if (isMainModule) {
   try { process.exit(main(process.argv.slice(2))); }
   catch (err) { process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`); process.exit(1); }
 }

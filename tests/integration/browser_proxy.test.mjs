@@ -1405,7 +1405,7 @@ test("staged proxy publication preserves previous authentication on failure and 
   assert.deepEqual(getSessionAuthRecords(root, "staged").authRecords, []);
 });
 
-for (const actualHeaded of [false, true]) test(`protected capture keeps the real authenticated proxy route and session generation (${actualHeaded ? "actual ordinary Chrome" : "simulated human"})`, {
+for (const actualHeaded of [false, true]) test(`retained-profile recovery keeps the real authenticated proxy route and session generation (${actualHeaded ? "actual ordinary Chrome" : "simulated human"})`, {
   skip: testChannel !== "chrome" || testMode !== "headless" || actualHeaded && process.platform !== "darwin", timeout: 30000,
 }, async t => {
   const dir = makeConfigDir(t, "pp-");
@@ -1469,10 +1469,13 @@ for (const actualHeaded of [false, true]) test(`protected capture keeps the real
       return context;
     },
   };
-  const handle = await login.serveLogin({
+  const handle = await login.serveClosedProfileLogin({
     configDir: dir, name: "protected", url: `${origin}/`, origins: [origin], browser: config,
     session: "protected", handoffId: handoff.handoffId,
-  }, { chromium: engine, startProtectedLogin: options => {
+  }, { chromium: engine,
+    observeLoginAccount: async page => await page.locator("#account-menu").isVisible()
+      ? { state: "verified", accountDigest: "synthetic-proxy-account" } : { state: "logged-out" },
+    startProtectedLogin: options => {
     relay = options.proxyServer;
     return startProtectedLogin(options, { spawn: (_executable, args, launchOptions) => {
       profileDirectory = args.find(arg => arg.startsWith("--user-data-dir=")).slice("--user-data-dir=".length);
@@ -1524,4 +1527,97 @@ for (const actualHeaded of [false, true]) test(`protected capture keeps the real
   assert.equal(restored.isError, undefined, mcp.textOf(restored));
   assert.match(mcp.textOf(await mcp.call("browser_snapshot")), /Private protected proxy task/);
   t.diagnostic(`Actual reference, Chrome capture and restored Chromium task used the pinned proxy; ordinary phase ${actualHeaded ? "used actual uninstrumented headed Chrome and synthetic server authentication" : "was simulated"}. Not a live-site or human sign-in trial.`);
+});
+
+test("live candidate capture, independent verification and published task keep the pinned authenticated proxy", {
+  skip: testChannel !== "chrome" || testMode !== "headless", timeout: 45000,
+}, async t => {
+  const root = makeConfigDir(t, "lp-");
+  const cert = generateSelfSignedCert(t, root);
+  const credentials = { username: "local-live-fixture", password: "local-live-password" };
+  const credentialsFile = "prometheus-proxy-secrets/live.json";
+  writeSecretFile(root, credentialsFile, credentials);
+  const proxy = createAuthProxyFixture(t, { ...credentials, loopbackOnly: true });
+  const server = await proxy.start();
+  let privateRequests = 0;
+  const target = https.createServer({ key: cert.key, cert: cert.cert }, (request, response) => {
+    assert.equal(request.headers["proxy-authorization"], undefined);
+    const authenticated = (request.headers.cookie || "").includes("live-session=synthetic");
+    if (request.url === "/private") {
+      if (authenticated) privateRequests++;
+      response.writeHead(authenticated ? 200 : 401, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ authenticated }));
+    } else response.end(`<button id="account-menu" ${authenticated ? "" : "hidden"}>Account</button>
+      <button id="login-control" ${authenticated ? "hidden" : ""}>Log in</button>
+      ${authenticated ? "<p>Private live proxy task</p>" : ""}`);
+  });
+  await new Promise(resolve => target.listen(0, "127.0.0.1", resolve));
+  t.after(() => { target.closeAllConnections(); return new Promise(resolve => target.close(resolve)); });
+  const origin = `https://127.0.0.1:${target.address().port}`;
+  const config = { routing: "managed", channel: "chromium", proxy: {
+    session: "live", strategy: "round-robin", pool: [{ id: "live-pinned", server, credentialsFile }],
+  } };
+  writeBrowserSettings(root, config);
+  await createSession(root, config);
+  const handoff = await issueLoginHandoff(root, config);
+  let source, sourcePage, relay, sourceClosed = false;
+  const pinned = options => ({ ...options, args: [...(options.args || []),
+    `--ignore-certificate-errors-spki-list=${cert.spkiPin}`, "--proxy-bypass-list=<-loopback>"] });
+  const engine = {
+    executablePath: () => chromium.executablePath(),
+    launch: options => {
+      relay ??= options.proxy.server;
+      assert.equal(options.proxy.server, relay);
+      return chromium.launch(pinned(options));
+    },
+  };
+  const handle = await login.serveProtectedLogin({
+    configDir: root, name: "live", url: `${origin}/`, origins: [origin], browser: config,
+    session: "live", handoffId: handoff.handoffId,
+  }, {
+    chromium: engine,
+    startProtectedLogin: async options => {
+      assert.equal(options.proxyServer, relay);
+      source = await chromium.launch(pinned({ channel: "chrome", headless: true, proxy: { server: relay } }));
+      const context = await source.newContext();
+      await context.addCookies([{ name: "live-session", value: "synthetic", url: origin }]);
+      sourcePage = await context.newPage();
+      await sourcePage.goto(`${origin}/`);
+      await sourcePage.evaluate(() => { window.originalFixtureDocument = true; });
+      return {
+        captureLive: async ({ inspect, beforeCapture }) => {
+          beforeCapture();
+          const result = await inspect(context);
+          assert.equal(await sourcePage.evaluate(() => window.originalFixtureDocument), true);
+          return result;
+        },
+        cancel: async () => { await source.close(); sourceClosed = true; }, retain() {}, dispose() {},
+      };
+    },
+    observeLoginAccount: async page => {
+      const authenticated = await page.evaluate(async () => (await fetch("/private")).status === 200);
+      return authenticated ? { state: "verified", accountDigest: "private-synthetic-account" } : { state: "logged-out" };
+    },
+  });
+  t.after(async () => {
+    await source?.close();
+    try { await login.loginCommand(root, "live", "cancel"); } catch {}
+    await handle.close();
+  });
+  await assert.rejects(rotateSession(root, config), /login helper is active/);
+  await login.loginCommand(root, "live", "complete");
+  const result = await login.waitForLoginResult(root, "live", AbortSignal.timeout(20000));
+  assert.equal(result.status, "verified");
+  assert.equal(result.verification.distribution, "chromium");
+  assert.equal(sourceClosed, true);
+  assert.equal(showSession(root, "live").generation, handoff.generation);
+  assert.deepEqual(showSession(root, "live").authRecords, ["live"]);
+  assert.equal(privateRequests, 2, "source and independent verifier both accessed private fixture");
+  const mcp = spawnMcpClient({ PROMETHEUS_CONFIG_DIR: root, TEST_PROXY_SPKI: cert.spkiPin, TEST_PROXY_PHASE: "task",
+    NODE_OPTIONS: `--import=${path.join(repoRoot, "tests/integration/browser_proxy_spki_preload.mjs")}` });
+  t.after(() => mcp.close());
+  const navigation = await mcp.call("browser_navigate", { url: `${origin}/` });
+  assert.equal(navigation.isError, undefined, mcp.textOf(navigation));
+  assert.match(mcp.textOf(await mcp.call("browser_snapshot")), /Private live proxy task/);
+  t.diagnostic("Actual Chrome source, fresh Chromium candidate verification, and subsequent published task used the pinned authenticated proxy. Human launch and native approval were simulated.");
 });

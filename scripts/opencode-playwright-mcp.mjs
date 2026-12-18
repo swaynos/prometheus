@@ -55,6 +55,12 @@ const toolDef = (name, description, properties = {}, required) => ({
 const TOOLS = [
   toolDef("browser_navigate", "Navigate to a URL. Optionally select a load event and wait for a visible readiness selector without fixed sleeps.", { url: { type: "string" }, wait_until: { type: "string", enum: WAIT_UNTIL_ENUM }, ready_selector: { type: "string" }, timeout: { type: "number", description: "Total navigation/readiness budget in seconds, bounded by the transport budget." }, humanize: { type: "boolean", description: "Simulate human behavior (2-4s settle delay post-navigation)." } }, ["url"]),
   toolDef("browser_status", "Return non-secret browser runtime and page health metadata."),
+  toolDef("browser_login", "Native-only protected login. Start ordinary dedicated Chrome after explicit human authorization. After the human replies done, complete coordinates native Chrome approval and verified restoration. Status inspects the same operation without repeating it.", {
+    action: { type: "string", enum: ["start", "complete", "status", "cancel", "preserve"] },
+    name: { type: "string" }, url: { type: "string" },
+    origins: { type: "array", items: { type: "string" } },
+    proxy_session: { type: "string" }, session_storage: { type: "boolean" },
+  }, ["action", "name"]),
   toolDef("browser_session_health", "Quickly check whether a saved login session is healthy using captured pre/post-login DOM structure and differential selectors.", { origin: { type: "string", description: "Approved origin to check (defaults to active page origin or sole hydrated/saved origin)." }, navigate_to_check_url: { type: "boolean", description: "Navigate to the captured post-login checkUrl before evaluating (default false)." }, include_snapshots: { type: "boolean", description: "Include captured before/after structural DOM snapshots (default true)." }, timeout: { type: "number", description: "Navigation/check budget in seconds when navigate_to_check_url is true." } }),
   toolDef("browser_takeover", "Pause agent access to an existing explicitly headed managed task for user control; requires prior user consent.", { user_requested: { type: "boolean" } }, ["user_requested"]),
   toolDef("browser_handback", "Resume after the user explicitly confirms handback; inspect the page before further actions.", { user_confirmed: { type: "boolean" } }, ["user_confirmed"]),
@@ -581,7 +587,7 @@ async function maybeHydrate(url) {
     let loaded;
     try { loaded = loadStateForOrigin({ configDir: CONFIG_DIR, name, origin }); } catch { continue; }
     if (!loaded) continue;
-    if (!loaded.verification?.selector && loaded.verification?.method !== "user-confirmed") {
+    if (!loaded.verification?.selector && !["user-confirmed", "independent-restoration"].includes(loaded.verification?.method)) {
       stateWithoutVerification = true;
       continue;
     }
@@ -602,7 +608,7 @@ async function verifyHydratedAccount(page, hydration) {
     verifiedOrigins.delete(hydration.origin);
     return;
   }
-  if (hydration.method === "user-confirmed") {
+  if (["user-confirmed", "independent-restoration"].includes(hydration.method)) {
     if (hydration.health) {
       const assessment = await evaluatePageHealth(page, hydration.health, {
         httpStatus: navigationStatuses.get(page) ?? null,
@@ -1539,7 +1545,7 @@ const HANDLERS = {
     }
     if (resolveHumanize(args.humanize)) await applyNavigationDelay(remaining());
     let authNote = "";
-    if (hydration?.method === "user-confirmed") {
+    if (["user-confirmed", "independent-restoration"].includes(hydration?.method)) {
       const assessment = originHealthResults.get(hydration.origin);
       if (!assessment) {
         authNote = "; user-confirmed state loaded: verify account or requested task access in this context before claiming login success";

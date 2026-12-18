@@ -3,12 +3,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+export const LOGIN_HANDOFF_VERSION = 2;
 
 const attemptID = value => typeof value === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
-const statuses = new Set(["opening", "awaiting-user", "capturing", "saved", "not-captured", "cancelled", "capture-failed"]);
+const statuses = new Set(["opening", "awaiting-user", "capturing", "saved", "not-captured", "cancelled", "capture-failed",
+  "handoff-running", "verified", "recovery-required"]);
 const phases = new Set(["reference-launch", "reference-context", "reference-navigation", "reference-snapshot",
   "capture", "capture-launch", "capture-context", "capture-navigation", "capture-readiness", "state-extraction",
-  "publication", "proxy-binding", "receipt", "cleanup"]);
+  "publication", "proxy-binding", "receipt", "cleanup", "attachment", "verification"]);
 const codes = new Set(["interrupted", "timeout", "http_denied", "launch_failed", "operation_failed"]);
 function directory(file, create = false) {
   if (create) fs.mkdirSync(file, { mode: 0o700 });
@@ -39,7 +41,7 @@ export function readLoginAttempt(root, attempt) {
   const value = JSON.parse(fs.readFileSync(file, "utf8"));
   if (value.version !== 1 || value.attempt !== attempt || typeof value.name !== "string" ||
       !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value.name) || !statuses.has(value.status) ||
-      !["active", "retained", "discarded", "transferred"].includes(value.ownership) ||
+      !["active", "retained", "discarded", "transferred", "released"].includes(value.ownership) ||
       typeof value.captureConsumed !== "boolean" ||
       value.failure && (!phases.has(value.failure.phase) || !codes.has(value.failure.code) ||
         value.failure.httpStatus !== undefined && (!Number.isInteger(value.failure.httpStatus) ||
@@ -115,6 +117,9 @@ export function publicLoginAttempt(value) {
     ownership: value.ownership, captureConsumed: value.captureConsumed,
     profileRetained: value.ownership === "retained",
     cleanupComplete: value.cleanupComplete === true,
+    ...(value.phase ? { phase: value.phase } : {}),
+    ...(value.verification ? { verification: { state: value.verification.state, distribution: value.verification.distribution,
+      sameAccount: value.verification.sameAccount === true } } : {}),
     ...(typeof value.statePublished === "boolean" ? { statePublished: value.statePublished } : {}),
     ...(value.failure ? { failure: {
       phase: value.failure.phase, code: value.failure.code,
@@ -144,6 +149,13 @@ export function discardLoginAttempt(root, attempt, name) {
     // discard remains unresolved, never an automatic recursive-delete retry.
     writeLoginAttempt(root, attempt, { ownership: "discarded", cleanupComplete: false });
     fs.rmSync(profile, { recursive: true });
+    const candidate = path.join(attemptDirectory(root, attempt), "candidate.json");
+    if (fs.lstatSync(candidate, { throwIfNoEntry: false })) {
+      const info = fs.lstatSync(candidate);
+      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 ||
+          (info.mode & 0o077) || (process.getuid && info.uid !== process.getuid())) throw new Error("unsafe recovery candidate");
+      fs.unlinkSync(candidate);
+    }
     return publicLoginAttempt(writeLoginAttempt(root, attempt, { cleanupComplete: true }));
   });
 }

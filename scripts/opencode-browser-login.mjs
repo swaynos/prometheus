@@ -10,6 +10,8 @@ import { fork } from "node:child_process";
 import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { startProtectedLogin, installedChromeExecutable } from "./opencode-browser-login-profile.mjs";
+import { observeLoginAccount, verifyLoginCandidate } from "./opencode-browser-login-verification.mjs";
+import { saveLoginCandidate, stageVerifiedLoginCandidate } from "./opencode-browser-login-candidate.mjs";
 import { taskRoleConfig, classifyRestoration } from "./opencode-browser-routing.mjs";
 import { writeLoginAttempt, listLoginAttempts, readLoginAttempt, publicLoginAttempt, discardLoginAttempt } from "./opencode-browser-login-recovery.mjs";
 import {
@@ -25,6 +27,7 @@ import {
 } from "./opencode-browser-state.mjs";
 import {
   captureLoginSnapshot,
+  captureAuthenticationSnapshot,
   buildHealthContext,
   evaluatePageHealth,
   sanitizeHealthUrl,
@@ -194,7 +197,7 @@ async function captureSessionStorage(page, origins) {
   return snapshot.entries && Object.keys(snapshot.entries).length ? { [origin]: snapshot.entries } : undefined;
 }
 
-function loginSocket(configDir, name) {
+export function loginSocket(configDir, name) {
   assertValidName(name);
   assertSafeSessionsDir(configDir);
   const dir = path.join(path.resolve(configDir), "prometheus-logins");
@@ -215,17 +218,17 @@ export async function loginCommand(configDir, name, action) {
     const socket = net.createConnection(socketPath);
     let data = "";
     socket.setTimeout(OPERATION_TIMEOUT_MS + 5000, () => socket.destroy(new Error("login command timed out")));
-    socket.once("connect", () => socket.write(`${JSON.stringify({ action })}\n`));
+    socket.once("connect", () => socket.write(`${JSON.stringify(typeof action === "object" ? action : { action })}\n`));
     socket.on("data", chunk => {
       data += chunk;
       if (data.length > 32768) socket.destroy(new Error("invalid login worker response"));
     });
     socket.once("error", error => {
       if (["ENOENT", "ECONNREFUSED"].includes(error.code) && action === "pending") resolve({ status: "not-running", name });
-      else if (["ENOENT", "ECONNREFUSED"].includes(error.code) && ["complete", "cancel"].includes(action)) {
+      else if (["ENOENT", "ECONNREFUSED"].includes(error.code) && ["complete", "cancel", "preserve"].includes(action)) {
         try {
           const result = readProtectedResult(configDir, name);
-          if (result && ["saved", "not-captured", "cancelled", "capture-failed"].includes(result.status)) resolve(result);
+          if (result && ["saved", "not-captured", "cancelled", "capture-failed", "verified", "recovery-required"].includes(result.status)) resolve(result);
           else reject(new LoginError("no pending login; inspect saved state before starting another login"));
         } catch { reject(new LoginError("login completion receipt unavailable; inspect saved state before retrying")); }
       }
@@ -257,25 +260,28 @@ function protectedResultPath(configDir, name, create = false) {
   return file;
 }
 
-function readProtectedResult(configDir, name) {
+export function readProtectedResult(configDir, name) {
   const file = protectedResultPath(configDir, name);
   if (!file || !fs.existsSync(file)) return null;
   const result = JSON.parse(fs.readFileSync(file, "utf8"));
   if (result.version !== 1 || result.name !== name || typeof result.attempt !== "string" ||
       !/^[a-f0-9-]{36}$/.test(result.attempt) ||
-      !["opening", "capturing", "saved", "not-captured", "cancelled", "capture-failed"].includes(result.status)) {
+      !["opening", "awaiting-user", "capturing", "saved", "not-captured", "cancelled", "capture-failed", "handoff-running", "verified", "recovery-required"].includes(result.status)) {
     throw new LoginError("invalid login completion receipt");
   }
   return {
     version: 1, name, status: result.status, attempt: result.attempt,
-    ...(["restoration_pending", "not_captured", "saved_unverified"].includes(result.authentication) ? { authentication: result.authentication } : {}),
+    ...(["restoration_pending", "not_captured", "saved_unverified", "verified", "candidate_unverified"].includes(result.authentication) ? { authentication: result.authentication } : {}),
+    ...(typeof result.phase === "string" ? { phase: result.phase } : {}),
+    ...(result.verification && ["verified", "logged-out", "account-mismatch", "inconclusive", "access-denied"].includes(result.verification.state)
+      ? { verification: { state: result.verification.state, distribution: result.verification.distribution, sameAccount: result.verification.sameAccount === true } } : {}),
     ...(typeof result.statePublished === "boolean" ? { statePublished: result.statePublished } : {}),
     ...(typeof result.cleanupComplete === "boolean" ? { cleanupComplete: result.cleanupComplete } : {}),
     ...(typeof result.captureConsumed === "boolean" ? { captureConsumed: result.captureConsumed } : {}),
     ...(typeof result.profileRetained === "boolean" ? { profileRetained: result.profileRetained } : {}),
     ...(result.failure && ["reference-launch", "reference-context", "reference-navigation", "reference-snapshot",
       "capture", "capture-launch", "capture-context", "capture-navigation", "capture-readiness", "state-extraction",
-      "publication", "proxy-binding", "receipt", "cleanup"].includes(result.failure.phase) &&
+      "publication", "proxy-binding", "receipt", "cleanup", "attachment", "verification"].includes(result.failure.phase) &&
       ["interrupted", "timeout", "http_denied", "launch_failed", "operation_failed"].includes(result.failure.code)
       ? { failure: { phase: result.failure.phase, code: result.failure.code,
         ...(Number.isInteger(result.failure.httpStatus) && result.failure.httpStatus >= 400 && result.failure.httpStatus <= 599
@@ -283,13 +289,41 @@ function readProtectedResult(configDir, name) {
   };
 }
 
-function writeProtectedResult(configDir, name, result) {
+export function writeProtectedResult(configDir, name, result) {
   const file = protectedResultPath(configDir, name, true);
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temporary, JSON.stringify({ version: 1, ...result, name }), { mode: 0o600, flag: "wx" });
     fs.renameSync(temporary, file);
   } finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
+}
+
+export async function waitForLoginResult(configDir, name, signal) {
+  signal?.throwIfAborted();
+  const file = protectedResultPath(configDir, name);
+  if (!file) throw new LoginError("login result is unavailable");
+  return new Promise((resolve, reject) => {
+    let watcher;
+    const finish = (error, value) => {
+      watcher?.close();
+      signal?.removeEventListener("abort", abort);
+      error ? reject(error) : resolve(value);
+    };
+    const abort = () => finish(new LoginError("login observation cancelled; worker outcome must be inspected"));
+    const inspect = () => {
+      try {
+        const result = readProtectedResult(configDir, name);
+        if (result?.status === "verified" && result.cleanupComplete === true ||
+            ["recovery-required", "cancelled", "capture-failed"].includes(result?.status) ||
+            result?.phase === "awaiting-fallback-approval") finish(null, result);
+      } catch { finish(new LoginError("login result observation failed; inspect before retrying")); }
+    };
+    watcher = fs.watch(path.dirname(file), (_event, name) => { if (!name || String(name) === path.basename(file)) inspect(); });
+    watcher.on("error", () => finish(new LoginError("login result observation failed")));
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    else inspect();
+  });
 }
 
 export async function startLogin(opts, dependencies = {}) {
@@ -397,7 +431,7 @@ async function inspectReadyAuthentication(page, before, origins, deadline, httpS
   let last;
   for (let sample = 0; sample < 64; sample++) {
     const timeout = Math.max(100, until - Date.now());
-    const after = await captureLoginSnapshot(page, origins, timeout);
+    const after = await captureAuthenticationSnapshot(page, origins, timeout);
     const health = buildHealthContext({ before, after, origins });
     const assessment = await evaluatePageHealth(page, health, {
       httpStatus, approvedOrigins: origins, timeoutMs: timeout,
@@ -418,6 +452,18 @@ async function inspectReadyAuthentication(page, before, origins, deadline, httpS
 }
 
 export async function serveProtectedLogin(opts, dependencies = {}) {
+  if (!opts.recoveryAttempt) {
+    const { serveLiveLogin } = await import("./opencode-browser-login-live.mjs");
+    return serveLiveLogin(opts, {
+      loginSocket, readProtectedResult, writeProtectedResult, readApprovedState,
+      captureSessionStorage, ...dependencies,
+    });
+  }
+  return serveClosedProfileLogin(opts, dependencies);
+}
+
+// Legacy retained-profile recovery only. New logins never use this path.
+export async function serveClosedProfileLogin(opts, dependencies = {}) {
   let profile, helperLease, proxyRelay, busy = false, ready = false, closed = false, stopped = false;
   let captureController = null;
   let capturePromise = null;
@@ -620,10 +666,14 @@ export async function serveProtectedLogin(opts, dependencies = {}) {
                 phase = "capture-readiness";
                 const { health, restoration } = await inspectReadyAuthentication(page, beforeSnapshot, opts.origins, deadline - 1000, response.status());
                 if (restoration.state !== "authenticated") return { authenticated: false };
+                const identityKey = randomUUID();
+                const account = await (dependencies.observeLoginAccount || observeLoginAccount)(page, { identityKey });
+                if (account.state !== "verified") return { authenticated: false };
                 phase = "state-extraction";
                 const state = await readApprovedState(captureContext, opts.origins);
                 const sessionStorage = opts.captureSessionStorage ? await captureSessionStorage(page, opts.origins) : undefined;
-                return { authenticated: true, captured: { storageState: state, health, ...(sessionStorage ? { sessionStorage } : {}) } };
+                return { authenticated: true, captured: { origins: opts.origins, checkUrl: health.checkUrl,
+                  identityKey, accountDigest: account.accountDigest, storageState: state, health, ...(sessionStorage ? { sessionStorage } : {}) } };
               },
             });
             const result = await capturePromise;
@@ -632,11 +682,18 @@ export async function serveProtectedLogin(opts, dependencies = {}) {
             if (verdict === "saved") {
               verifyProxy();
               if (captureController.signal.aborted) throw new LoginError("login capture was interrupted before publication");
-              phase = "publication";
-              const staged = (dependencies.stageState || stageState)({
-                configDir: opts.configDir, name: opts.name, origins: opts.origins,
-                ...captured, verification: { method: "user-confirmed" }, expectedGeneration,
+              phase = "verification";
+              const candidate = saveLoginCandidate(opts.configDir, attempt, captured);
+              writeLoginAttempt(opts.configDir, attempt, { candidateHash: candidate.hash, candidateGeneration: candidate.candidate.generation });
+              const verification = await (dependencies.verifyLoginCandidate || verifyLoginCandidate)({
+                candidate: candidate.candidate, browserConfig: opts.browser, chromium,
+                proxyServer: proxyRelay?.url, signal: captureController.signal,
+                observeAccount: dependencies.observeLoginAccount || observeLoginAccount,
               });
+              writeLoginAttempt(opts.configDir, attempt, { verification: { ...verification, candidateHash: candidate.hash } });
+              if (verification.state !== "verified" || !verification.sameAccount) throw new LoginError("retained capture restoration was not verified");
+              phase = "publication";
+              const staged = stageVerifiedLoginCandidate(opts.configDir, attempt, candidate.hash, verification);
               try {
                 writeLoginAttempt(opts.configDir, attempt, { stagedGeneration: staged.generation });
                 const publish = () => { phase = "publication"; return staged.publish(); };
@@ -656,7 +713,7 @@ export async function serveProtectedLogin(opts, dependencies = {}) {
           const result = {
             status: verdict, name: opts.name, attempt,
             cleanupComplete: false, captureConsumed, profileRetained: false,
-            ...(action === "complete" ? { authentication: verdict === "saved" ? "restoration_pending" : "not_captured" } : {}),
+            ...(action === "complete" ? { authentication: verdict === "saved" ? "verified" : "not_captured" } : {}),
           };
           phase = "receipt";
           writeLoginAttempt(opts.configDir, attempt, { status: verdict });
@@ -911,7 +968,7 @@ function remove(args) {
   return 0;
 }
 
-async function main(argv) {
+export async function main(argv, dependencies = {}) {
   const args = parseArgs(argv);
   const action = args._[0];
   switch (action) {
@@ -922,17 +979,23 @@ async function main(argv) {
       if (protectedLogin) installedChromeExecutable();
       assertBundledBrowserInstalled((await import("playwright")).chromium,
         protectedLogin ? taskRoleConfig(opts.browser, "task") : opts.browser, protectedLogin ? "task" : "login");
-      process.stdout.write(`${JSON.stringify(await startLogin(opts))}\n`);
+      process.stdout.write(`${JSON.stringify(await startLogin(opts, dependencies))}\n`);
       return 0;
     }
     case "complete":
     case "cancel":
+    case "preserve":
     case "pending":
       process.stdout.write(`${JSON.stringify(await loginCommand(requireConfigDir(args), args.name, action))}\n`);
       return 0;
     case "worker":
       if (!process.send) throw new LoginError("login worker requires its private parent channel");
-      process.once("message", opts => { void serveLogin(opts); });
+      process.once("message", opts => {
+        void (dependencies.serveLogin || serveLogin)(opts).catch(() => {
+          if (process.connected) process.send({ error: "login preparation failed; inspect the private attempt receipt before retrying" },
+            () => { if (process.connected) process.disconnect(); });
+        });
+      });
       return null;
     case "capture":
       throw new LoginError("blocking capture was removed; use start, ask the user to log in and reply, then complete");
@@ -972,19 +1035,23 @@ async function main(argv) {
       }
       const opts = validateStartArgs({ ...args, url: source.checkUrl, origin: source.origins,
         ...(source.proxySession ? { session: source.proxySession } : {}) });
-      await startLogin({ ...opts, recoveryAttempt: source.attempt, captureAuthorized: true });
+      await startLogin({ ...opts, recoveryAttempt: source.attempt, captureAuthorized: true }, dependencies);
       process.stdout.write(`${JSON.stringify(await loginCommand(configDir, opts.name, "complete"))}\n`);
       return 0;
     }
     case "remove":
       return remove(args);
     default:
-      process.stderr.write("usage: opencode-browser-login.mjs <start|complete|cancel|pending|status|health|remove|recovery-list|recovery-status|recover|discard> --config-dir <dir> [--name <name>] ...\n");
+      process.stderr.write("usage: opencode-browser-login.mjs <start|complete|cancel|preserve|pending|status|health|remove|recovery-list|recovery-status|recover|discard> --config-dir <dir> [--name <name>] ...\n");
       throw new LoginError(action ? `unknown action: ${action}` : "no action given");
   }
 }
 
-if (process.argv[1] && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1])) {
+// Native OpenCode imports this library from a compiled Bun executable whose
+// argv can name a virtual filesystem entry. That entry is not a CLI script.
+let isMainModule = false;
+try { isMainModule = Boolean(process.argv[1]) && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]); } catch {}
+if (isMainModule) {
   main(process.argv.slice(2))
     .then((code) => { if (code !== null) process.exit(code ?? 0); })
     .catch((err) => {

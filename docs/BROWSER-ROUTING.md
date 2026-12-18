@@ -9,8 +9,9 @@ already installed runtime.
 
 The installer registers the native adapter and selects managed routing while
 preserving legacy preferences for rollback. The protected login worker opens
-ordinary Chrome without automation during human control, then captures once
-after window closure and confirmation. User-assisted live-site demonstrations
+ordinary Chrome without automation during human control, then uses native,
+human-approved post-login attachment without window closure.
+User-assisted live-site demonstrations
 and migration of an existing locally modified installation require separate
 evidence; fixture tests do not establish those outcomes.
 
@@ -21,7 +22,7 @@ evidence; fixture tests do not establish those outcomes.
 | Task | Bundled full Chromium | Headless |
 | Authenticated task | Bundled full Chromium | Headless |
 | Authenticated task fallback | Installed Google Chrome, dedicated profile | Headless |
-| Login | Installed Google Chrome, dedicated profile | Headed human ceremony; then authorized headless capture |
+| Login | Installed Google Chrome, dedicated profile | Headed human ceremony; then native-approved live capture |
 
 Interactive task browsing is unsupported in the managed worker. Its catalog
 omits `browser_takeover` and `browser_handback`. Legacy low-level execution is
@@ -34,42 +35,66 @@ Use `state` to distinguish multiple matching saved accounts.
 
 ## Protected login
 
-Use the login helper with the installed managed settings. Ask the human to finish
-sign-in, close the dedicated window, and confirm once. The worker does not attach
-a debugger or enable a debugging endpoint during that human phase.
-It collects the logged-out reference in another profile after the window closes.
-It then reopens the dedicated login profile headlessly for one capture.
-Capture keeps installed Chrome's native OS credential-store identity; it does
-not use Playwright's mock keychain or basic-password-store defaults against the
-ordinary profile. A controlled real-headed-Chrome cookie fixture reproduced
-cookie loss with those defaults and restored successfully without them. This
-does not establish the cause of any earlier live-site failure.
+Prefer native `browser_login` with `start`, `complete`, `status`, `preserve`, and `cancel`
+actions. Start requires explicit authorization for the named site. It collects
+an isolated logged-out reference before launching ordinary installed Chrome.
+A denied reference stops preparation before asking the human to sign in.
 
-On macOS, closing the last document window may leave Chrome's process and tiny
-off-screen utility windows alive. Only after completion confirmation, the helper
-checks WindowServer metadata without Apple Events to Chrome, debugging, page
-inspection, or screenshots. It gracefully stops only its owned process if no
-document-sized windows remain. Minimized and off-screen document windows still
-block capture; unavailable metadata never authorizes termination.
+Ask the human to finish sign-in, leave Chrome open, and reply `done` once.
+No debugger, page observation, screenshots, or recording operates during human
+sign-in. After confirmation, the worker opens
+`chrome://inspect/#remote-debugging` in its exact owned Chrome process. On macOS,
+PID-addressed Apple Events open only the settings tab; they do not read the
+authenticated tab or operate Chrome's permission controls. Native tab delivery
+on other platforms is not yet qualified and must stop safely.
+macOS can also require Automation permission for the settings-tab Apple Event.
+A refusal stops the handoff; the agent must not operate OS permission controls.
 
-`saved` means approved state was captured and task restoration remains pending.
-`not-captured` means authentication did not survive or could not be established.
-`capture-failed` reports an interrupted or failed capture. Preserve and inspect
-that result rather than repeating login or capture automatically.
-New failure receipts include a bounded phase, error category, and HTTP status
-when observed, never page content, URLs, cookies, or exception text.
-Completion receipts survive a lost response. Repeating completion reads the
-receipt without another browser launch. Unsuccessful or stale publication keeps
-the previous saved record; if state was published before a later association
-failure, the receipt reports `statePublished` and does not claim task success.
+The human enables debugging and approves Chrome's native connection dialog.
+No second conversation reply is required. The worker observes only its private
+endpoint file after handback and verifies the owning listener PID before one
+connection request. A rejected or uncertain connection is not automatically
+repeated. Playwright attaches with `noDefaults` and does not reload, navigate,
+or replace the authenticated document.
+
+Capture creates an owner-only candidate under the attempt's private recovery
+directory. Normal state lookup cannot select it. The client disconnects without
+closing the original browser. Fresh headless bundled Chromium must establish
+authenticated-only access and the same account using a trusted read-only site
+check. Current account checks cover ChatGPT and Roblox; unsupported websites
+remain inconclusive rather than accepting DOM changes as account proof.
+
+Positive logged-out evidence can request candidate-scoped native OpenCode
+permission for installed headless Chrome. `--auto` and explicit-denial behavior
+remain unchanged; neither bypasses Chrome's separate native connection dialog.
+Candidate verification never publishes state to obtain fallback permission.
+
+Only verified candidates can replace saved authentication. Publication
+revalidates previous authentication and proxy generations under the existing
+transactional binding mechanism. Record locks are not held while waiting for
+human approval. Success reports `verified`, the verification distribution, and
+the same-account result before releasing the original browser. A subsequent
+task must still verify its requested outcome.
+
+Failure reports `recovery-required` and preserves the original active browser,
+private candidate, previous authentication, and route ownership. Repeated
+completion inspects the same operation. CLI completion returns durable progress;
+native completion observes result events and mediates native fallback.
+Transport cancellation does not authorize replay or destructive cleanup.
+Native cancellation also stops unfinished verification before publication while
+preserving the source browser. If recovery requires releasing that browser,
+explicit `preserve` gracefully closes only the owned login browser and retains
+its profile and candidate. `cancel` instead discards the attempt's private
+profile and candidate. Neither action grants a new capture.
 
 ### Private recovery
 
-Shutdown and profile deletion are separate operations. Completed and failed
+Shutdown and profile deletion are separate operations. Released
 capture profiles move to owner-only
 `<config_dir>/prometheus-login-recovery/<attempt-id>/profile` after confirmed
-shutdown; cancellation explicitly discards the active profile. Successful capture
-also retains its profile while task restoration remains unverified.
+shutdown; cancellation explicitly discards the active profile. Successful
+publication retains its released profile for recovery. Failed live handoffs
+keep the original browser active; they never move a still-owned profile.
 Inactive recovery profiles do not block an installed runtime upgrade.
 
 An owner-only per-attempt journal records capture consumption **before** dispatch.
@@ -100,10 +125,10 @@ Discard requires the exact matching, retained, fully released attempt and refuse
 profile with a remaining browser ownership lock. It is an explicit permanent
 deletion, not a retry or a reset of capture authorization.
 
-Capture observes delayed authenticated application structure for up to five
-seconds within the existing thirty-second automated capture budget. It uses
-bounded DOM-change observation, not human-phase polling. Missing or conflicting
-evidence remains inconclusive and preserves the profile.
+Account checks allow bounded application initialization and require positive
+authenticated account evidence. Human sign-in and Chrome permission decisions
+have no automated deadline. Capture and verification have bounded automated
+budgets. Missing or conflicting evidence remains inconclusive.
 
 Proxy-backed state is staged privately under its authentication-record lock.
 The proxy registry binds the exact staged generation before the atomic state
@@ -171,6 +196,7 @@ PROMETHEUS_TEST_BROWSER_CHANNEL=chrome node --test tests/integration/browser_man
 PROMETHEUS_TEST_BROWSER_CHANNEL=chrome npm run test:browser:native
 PROMETHEUS_BROWSER_MANAGED=1 node --test --test-name-pattern='end-to-end Playwright' tests/integration/browser_proxy.test.mjs
 PROMETHEUS_TEST_BROWSER_CHANNEL=chrome node --test tests/integration/browser_protected_worker.test.mjs
+PROMETHEUS_TEST_BROWSER_CHANNEL=chrome node --test --test-concurrency=1 tests/integration/browser_login_attachment.test.mjs tests/integration/browser_login_live.test.mjs
 npm test
 ```
 
@@ -188,3 +214,44 @@ The macOS worker tests inspect the owned process tree and headless launch flags.
 They check that the bundled executable handles ordinary tasks, installed Chrome
 handles authorized fallback, and owned task processes exit on cleanup. They
 never inspect or close unrelated personal Chrome processes.
+
+### Manual native-consent qualification
+
+Automated live-worker fixtures simulate the human launch and Chrome permission
+approval. Separate real Chrome tests qualify exact-PID settings delivery and
+CDP disconnection with a synthetic startup debugging endpoint. Neither proves
+that the human-approved native connection ceremony passed.
+
+Before a live-site trial, use an isolated installed runtime for the controlled
+native-consent demonstration. Do not start it until the human is ready:
+
+```sh
+node tests/qualification/native_login_handoff.mjs \
+  --runtime "$QUALIFICATION_RUNTIME" --authorize-native-demo
+```
+
+`QUALIFICATION_RUNTIME` must be the absolute directory of the isolated installed
+package. The harness starts a loopback HTTPS fixture and an ordinary dedicated
+Chrome. It pins only that fixture certificate. No real credentials or external
+website requests are required.
+
+The human clicks **Sign in (local demo)** and says `done` once. Use the exact
+configuration directory printed by the harness for `QUALIFICATION_CONFIG`:
+
+```sh
+node "$QUALIFICATION_RUNTIME/opencode-browser-login.mjs" complete \
+  --config-dir "$QUALIFICATION_CONFIG" --name site
+```
+
+Chrome then opens its native debugging settings. The human enables debugging
+and approves the connection; the harness continues automatically. It records
+only sanitized evidence in `qualification-result.json` under that configuration
+directory. A pass requires original-document preservation, restored private
+access with session storage, same-account verification, publication, and source
+browser release. Failure preserves the original browser for inspection rather
+than retrying capture. A local pass is not ChatGPT or Roblox acceptance.
+
+Personal runtime updates remain blocked while earlier login ownership is
+active or uncertain. Do not declare `--quiescent` to bypass that blocker.
+Previous runtimes that cannot read native-login candidates or independently
+verified authentication are refused during rollback.

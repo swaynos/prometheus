@@ -418,6 +418,44 @@ export async function captureLoginSnapshot(page, approvedOrigins = [], timeoutMs
   }
 }
 
+// Login handoff snapshots have a narrower contract than general page health:
+// fixed authentication selectors and labels only. No titles, headings, history
+// links, account names, generated attributes, or conversation text leave Chrome.
+export async function captureAuthenticationSnapshot(page, approvedOrigins = [], timeoutMs = DEFAULT_CAPTURE_TIMEOUT_MS) {
+  const origin = new URL(page.url()).origin;
+  if (!approvedOrigins.includes(origin)) return { approvedOrigin: false, origin, redirectedToExternalAuth: true };
+  let timer;
+  try {
+    const snapshot = await Promise.race([
+      page.evaluate(() => {
+        const visible = element => Boolean(element && !element.closest('[hidden], [aria-hidden="true"]') &&
+          element.getClientRects().length && getComputedStyle(element).visibility !== "hidden" &&
+          getComputedStyle(element).display !== "none");
+        const definitions = [
+          ["#account-menu", "Account"], ["#login-control", "Log in"], ["#login-button", "Log in"],
+          ["#navbar-settings", "Account"], ["#nav-settings", "Account"], ["#nav-logout", "Log out"],
+          ['[data-testid="accounts-profile-button"]', "Account"],
+          ['[data-testid="profile-button"]', "Account"], ['[data-testid="user-menu-button"]', "Account"],
+          ['[data-testid="login-button"]', "Log in"],
+          ['[aria-label="Open profile menu"]', "Account"], ['[aria-label="Open user menu"]', "Account"],
+          ['a[href="/auth/login"]', "Log in"], ['input[type="password"]', ""],
+        ];
+        const controls = definitions.filter(([selector]) => [...document.querySelectorAll(selector)].some(visible))
+          .map(([selector, label]) => ({ tag: selector.startsWith("input") ? "input" : "button", selector, label }));
+        return { approvedOrigin: true, url: `${location.origin}/`, hasAuthForm: controls.some(control => control.selector === 'input[type="password"]'),
+          title: "", headings: [], landmarks: [], controls, elementSelectors: controls.map(control => control.selector),
+          authenticationComponents: [
+            ...(controls.some(control => control.label === "Log in") ? ["login-control"] : []),
+            ...(controls.some(control => control.label === "Log out") ? ["logout-control"] : []),
+          ] };
+      }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("authentication snapshot deadline expired")), timeoutMs); }),
+    ]);
+    if (new URL(snapshot.url).origin !== origin) throw new Error("authentication snapshot origin changed");
+    return normalizeCapturedSnapshot(snapshot);
+  } finally { clearTimeout(timer); }
+}
+
 function selectorStabilityScore(selector) {
   if (selector === 'input[type="password"]') return 60;
   if (selector.startsWith("#")) return 50;

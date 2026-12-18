@@ -1,11 +1,13 @@
 // Protected login lifecycle. The human phase is an ordinary Chrome process,
-// never a Playwright launch. Capture requires confirmation AND process exit.
+// never a Playwright launch. New handoffs attach with native human approval.
+// Closed-profile capture remains available only for explicit retained recovery.
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolveChromeExecutablePath } from "./opencode-browser-runtime.mjs";
 import { retainLoginProfile, claimRetainedLogin } from "./opencode-browser-login-recovery.mjs";
+import { attachLoginBrowser } from "./opencode-browser-login-attachment.mjs";
 
 // WindowServer metadata only. Never use Apple Events against Chrome, debugging,
 // page inspection, or screenshots to decide whether the human window closed.
@@ -116,6 +118,54 @@ export async function startProtectedLogin({
   }
   return {
     status: () => ({ phase, captureConsumed: consumed }),
+    identity: () => ({ pid: child?.pid ?? null, profileDir, executable }),
+    async captureLive({ userConfirmed, chromium, inspect, signal, onPhase, beforeCapture } = {}) {
+      if (userConfirmed !== true) throw new Error("explicit human completion confirmation required");
+      if (consumed) throw new Error("the single authorized capture has already been consumed");
+      if (phase !== "awaiting-human") throw new Error("live handoff is not eligible for dispatch; inspect the existing attempt");
+      if (!child || child.exitCode !== null || child.signalCode !== null) {
+        throw new Error("original login browser is unavailable; preserve the profile for authorized recovery");
+      }
+      if (typeof inspect !== "function" || typeof beforeCapture !== "function") throw new Error("durable capture authorization required");
+      let connection;
+      let timer;
+      const browserExit = new AbortController();
+      const browserExited = () => browserExit.abort();
+      child.once("exit", browserExited);
+      const handoffSignal = signal ? AbortSignal.any([signal, browserExit.signal]) : browserExit.signal;
+      phase = "handoff-confirmed";
+      try {
+        connection = await (dependencies.attachLoginBrowser || attachLoginBrowser)(
+          { pid: child.pid, profileDir, executable },
+          { chromium, signal: handoffSignal, onPhase: value => { phase = value; onPhase?.(value); } });
+        handoffSignal.throwIfAborted();
+        // Persist consumption immediately before reading authentication, not
+        // before the indefinite native approval wait.
+        beforeCapture();
+        consumed = true;
+        phase = "capturing";
+        const result = await Promise.race([
+          inspect(connection.context),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("authentication capture deadline expired; inspect before retrying")), 30000);
+          }),
+        ]);
+        handoffSignal.throwIfAborted();
+        phase = "candidate-saved";
+        return result;
+      } catch (error) {
+        phase = "recovery-required";
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        child.removeListener("exit", browserExited);
+        // Disconnect only. On failure the human's working browser stays open.
+        if (connection) {
+          try { await connection.disconnect(); }
+          catch { phase = "recovery-required"; throw new Error("debugging disconnection is unresolved"); }
+        }
+      }
+    },
     async confirmClosed({ userConfirmed } = {}) {
       if (userConfirmed !== true) throw new Error("explicit human completion confirmation required");
       if (!child || child.exitCode !== null || child.signalCode !== null) return true;

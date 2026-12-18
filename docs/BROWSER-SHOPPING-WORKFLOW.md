@@ -15,7 +15,9 @@ Before changing a real cart, obtain explicit approval for the exact product, var
 
 Use automatic managed browser routing. Existing authentication is preferred.
 Human login uses a separate ordinary Chrome window without prior debugging.
-Close that window and confirm once before headless capture and task restoration.
+Leave that window open and confirm once. Then enable remote debugging and
+approve Chrome's native connection request. The helper captures the live session
+and verifies independent restoration before it releases the login browser.
 Do not complete the cart task in the login window.
 
 A server-persisted cart may be available when the user signs in independently in

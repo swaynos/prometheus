@@ -7,7 +7,9 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
-import { serveLogin, loginCommand } from "../../scripts/opencode-browser-login.mjs";
+// Explicitly retained historical closed-profile coverage. Normal open-browser
+// handoff is covered by browser_login_live and browser_login_attachment.
+import { serveClosedProfileLogin as serveLogin, loginCommand } from "../../scripts/opencode-browser-login.mjs";
 import { startProtectedLogin, installedChromeExecutable } from "../../scripts/opencode-browser-login-profile.mjs";
 import { readRecord, saveState } from "../../scripts/opencode-browser-state.mjs";
 import { BrowserWorker } from "../../scripts/opencode-browser-worker.mjs";
@@ -71,6 +73,8 @@ async function fixture(t, { existing = false, referenceDenied = false, delayMs =
     ...(uncertainClose ? { session: "fixture", handoffId: "fixture" } : {}),
   }, {
     chromium: engine,
+    observeLoginAccount: async page => await page.locator("#private-task").isVisible()
+      ? { state: "verified", accountDigest: "synthetic-recovery-account" } : { state: "logged-out" },
     ...(uncertainClose ? {
       joinLoginHelper: async () => ({ generation: 1, server: "http://127.0.0.1:9", credentials: null, release: () => { releases++; } }),
       verifySessionGeneration: () => {},
@@ -132,12 +136,12 @@ test("one confirmation captures once and the saved session restores actual priva
   await f.closeHuman(true);
   const result = await f.complete();
   assert.equal(result.status, "saved");
-  assert.equal(result.authentication, "restoration_pending");
-  assert.deepEqual(f.counts(), { references: 1, captures: 1 });
+  assert.equal(result.authentication, "verified");
+  assert.deepEqual(f.counts(), { references: 2, captures: 1 });
   const replay = await f.complete();
   assert.equal(replay.attempt, result.attempt);
   assert.equal(replay.status, "saved");
-  assert.deepEqual(f.counts(), { references: 1, captures: 1 });
+  assert.deepEqual(f.counts(), { references: 2, captures: 1 });
   assert.doesNotMatch(JSON.stringify(result), /private-fixture-state/);
   const record = readRecord(f.root, "site");
   assert.ok(record.health.before);
@@ -170,9 +174,9 @@ test("lost authentication and stale concurrent capture preserve the previous sav
     const result = await f.complete();
     assert.equal(result.status, concurrent ? "capture-failed" : "not-captured");
     assert.equal(readRecord(f.root, "site").generation, previous.generation);
-    assert.deepEqual(f.counts(), { references: 1, captures: 1 });
+    assert.deepEqual(f.counts(), { references: concurrent ? 2 : 1, captures: 1 });
     assert.equal((await f.complete()).attempt, result.attempt);
-    assert.deepEqual(f.counts(), { references: 1, captures: 1 });
+    assert.deepEqual(f.counts(), { references: concurrent ? 2 : 1, captures: 1 });
   }
 });
 
@@ -198,7 +202,7 @@ for (const scenario of ["success", "crash", "recover", "installed-recover"]) tes
     }
   }
   const cli = async action => JSON.parse((await promisify(execFile)(process.execPath,
-    [script, action === "recover-no-authorization" ? "recover" : action, "--config-dir", root, "--name", "site",
+    [new URL("./browser_legacy_recovery_cli_fixture.mjs", import.meta.url).pathname, action === "recover-no-authorization" ? "recover" : action, "--config-dir", root, "--name", "site",
       ...(action === "start" ? ["--url", `${protectedOrigin}/`, "--origin", protectedOrigin] : []),
       ...(action.startsWith("recover") ? ["--attempt", recoveryAttempt, ...(action === "recover" ? ["--authorize-capture"] : [])] : [])],
     { env: { ...process.env, NODE_OPTIONS: `--import=${new URL("./browser_protected_detached_preload.mjs", import.meta.url).href}`,
@@ -243,7 +247,7 @@ for (const scenario of ["success", "crash", "recover", "installed-recover"]) tes
     assert.equal(readLoginAttempt(root, recoveryAttempt).captureConsumed, false);
     assert.equal(fs.readFileSync(marker).equals(humanMarker), true, "recovery must not spawn another human process");
     assert.equal((await cli("complete")).attempt, recovered.attempt);
-    assert.equal(readRecord(root, "site").verification.method, "user-confirmed");
+    assert.equal(readRecord(root, "site").verification.method, "independent-restoration");
     return;
   }
   if (crash) {
@@ -262,7 +266,7 @@ for (const scenario of ["success", "crash", "recover", "installed-recover"]) tes
   assert.equal(result.status, "saved");
   assert.equal(result.cleanupComplete, true);
   assert.deepEqual(await cli("complete"), { version: 1, ...result });
-  assert.equal(readRecord(root, "site").verification.method, "user-confirmed");
+  assert.equal(readRecord(root, "site").verification.method, "independent-restoration");
   assert.deepEqual(fs.readdirSync(path.join(root, "prometheus-logins", "profiles")), []);
   t.diagnostic("Detached CLI transport and real capture passed; the ordinary human process was simulated.");
 });

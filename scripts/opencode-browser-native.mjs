@@ -1,8 +1,73 @@
 // Separate browser adapter. Does not register commands, change agents, grant
 // broad permissions, or invoke /browser or /goal.
 import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { fork } from "node:child_process";
 import { BrowserWorker } from "./opencode-browser-worker.mjs";
 import { FallbackAuthority, FALLBACK_PERMISSION } from "./opencode-browser-authority.mjs";
+import { startLogin, validateStartArgs, loginCommand, readProtectedResult, waitForLoginResult } from "./opencode-browser-login.mjs";
+import { readLoginAttempt } from "./opencode-browser-login-recovery.mjs";
+
+export async function executeNativeLogin(input, context, { configDir, authority, nodeExecutable = process.execPath, start = startLogin, command = loginCommand } = {}) {
+  if (!context.sessionID || context.signal?.aborted) throw new Error("native login ownership unavailable");
+  if (input.action === "start") {
+    const options = validateStartArgs({ "config-dir": configDir, name: input.name, url: input.url,
+      origin: input.origins, session: input.proxy_session, "session-storage": input.session_storage });
+    const nativeCapability = randomUUID();
+    // Like native task workers, native login always selects its protected role.
+    // Legacy launcher preferences must never enable automation before sign-in.
+    const result = await start({ ...options, browser: { ...options.browser, routing: "managed" },
+      nativeSessionID: context.sessionID, nativeCapability }, {
+      // Compiled OpenCode is Bun. Its --smol/--user-agent flags are not Node
+      // flags; neither those flags nor Bun's binary IPC format may cross over.
+      fork: (file, args, options) => fork(file, args, {
+        ...options, execPath: nodeExecutable, execArgv: [], serialization: "json",
+      }),
+    });
+    if (context.signal?.aborted) {
+      await command(configDir, input.name, { action: "native-interrupt", sessionID: context.sessionID, capability: nativeCapability }).catch(() => {});
+      context.signal.throwIfAborted();
+    }
+    return result;
+  }
+  const receipt = readProtectedResult(configDir, input.name);
+  if (!receipt) throw new Error("no owned login attempt");
+  const journal = readLoginAttempt(configDir, receipt.attempt);
+  if (journal.nativeSessionID !== context.sessionID || !journal.nativeCapability) throw new Error("login attempt belongs to another conversation");
+  if (!["complete", "status", "cancel", "preserve"].includes(input.action)) throw new Error("unknown native login action");
+  if (receipt.cleanupComplete === true &&
+      ["verified", "recovery-required", "cancelled", "capture-failed"].includes(receipt.status)) return receipt;
+  const request = { sessionID: context.sessionID, capability: journal.nativeCapability };
+  const interrupt = () => {
+    void command(configDir, input.name, { action: "native-interrupt", ...request }).catch(() => {});
+  };
+  context.signal?.addEventListener("abort", interrupt, { once: true });
+  try {
+    context.signal?.throwIfAborted();
+    let result = await command(configDir, input.name, input.action === "status" ? "pending" : input.action);
+    if (result.status === "not-running") throw new Error("login worker unavailable; inspect original browser ownership before proceeding");
+    if (input.action === "complete" && result.status === "handoff-running") {
+      result = await waitForLoginResult(configDir, input.name, context.signal);
+    }
+    if (["verified", "recovery-required", "cancelled", "capture-failed"].includes(result.status)) return result;
+    result = await command(configDir, input.name, { action: "native-pending", ...request });
+    if (result._meta?.scope) {
+      try {
+        await authority.authorize(result._meta.scope, context);
+      } catch (error) {
+        await command(configDir, input.name, { action: "native-denied", ...request });
+        throw error;
+      }
+      context.signal?.throwIfAborted();
+      result = await command(configDir, input.name, { action: "native-fallback", ...request });
+      if (input.action === "complete" && result.status === "handoff-running") {
+        result = await waitForLoginResult(configDir, input.name, context.signal);
+      }
+    }
+    const { _meta, ...publicResult } = result;
+    return publicResult;
+  } finally { context.signal?.removeEventListener("abort", interrupt); }
+}
 
 export async function setupBrowserNative(ctx, { configDir, server, environment, nodeExecutable } = {}) {
   if (typeof ctx.tool?.transform !== "function" || typeof ctx.permission?.assert !== "function" ||
@@ -21,6 +86,7 @@ export async function setupBrowserNative(ctx, { configDir, server, environment, 
   environment = Object.fromEntries(Object.entries(environment).map(([key, value]) =>
     [key, value.replace(/\{env:([^}]+)\}/g, (_, name) => process.env[name] || "")]));
   const workers = new Map();
+  const loginOperations = new Map();
   const authority = new FallbackAuthority(ctx.permission);
   let disposed = false;
   // Native configured deny is final and never invokes evaluate hooks. A broad
@@ -54,6 +120,21 @@ export async function setupBrowserNative(ctx, { configDir, server, environment, 
         definition.execute = async (input, context) => {
           if (disposed || context.signal?.aborted) throw new Error("native browser ownership unavailable");
           if (!context.sessionID) throw new Error("native session context missing");
+          if (name === "browser_login") {
+            if (loginOperations.has(context.sessionID)) throw new Error("native login operation is already active; inspect its durable attempt");
+            const operation = new AbortController();
+            const abort = () => operation.abort();
+            context.signal?.addEventListener("abort", abort, { once: true });
+            loginOperations.set(context.sessionID, operation);
+            try {
+              const output = await executeNativeLogin(input, { ...context, signal: operation.signal },
+                { configDir, authority, nodeExecutable });
+              return { output, content: [{ type: "text", text: JSON.stringify(output) }] };
+            } finally {
+              loginOperations.delete(context.sessionID);
+              context.signal?.removeEventListener("abort", abort);
+            }
+          }
           let worker = workers.get(context.sessionID);
           if (!worker) {
             worker = new BrowserWorker({ server, configDir, sessionID: context.sessionID, environment, nodeExecutable });
@@ -95,6 +176,7 @@ export async function setupBrowserNative(ctx, { configDir, server, environment, 
           continue;
         }
         authority.releaseSession(sessionID);
+        loginOperations.get(sessionID)?.abort();
         const worker = workers.get(sessionID);
         workers.delete(sessionID);
         await worker?.close();
@@ -102,6 +184,7 @@ export async function setupBrowserNative(ctx, { configDir, server, environment, 
     } catch {
       if (!events.signal.aborted) {
         disposed = true;
+        for (const operation of loginOperations.values()) operation.abort();
         await Promise.allSettled([...workers.values()].map(worker => worker.close()));
       }
     }
@@ -109,6 +192,7 @@ export async function setupBrowserNative(ctx, { configDir, server, environment, 
   return async () => {
     disposed = true;
     events.abort();
+    for (const operation of loginOperations.values()) operation.abort();
     void observing;
     for (const sessionID of workers.keys()) authority.releaseSession(sessionID);
     await Promise.allSettled([...workers.values()].map(worker => worker.close()));

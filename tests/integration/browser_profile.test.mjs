@@ -15,7 +15,7 @@ import { saveState } from '../../scripts/opencode-browser-state.mjs';
 
 const repo = path.resolve(import.meta.dirname, '../..');
 const moduleURL = pathToFileURL(path.join(repo, 'scripts/browser-profile.mjs')).href;
-const runtimeNames = ['state', 'health', 'components', 'routing', 'scope', 'authority', 'native', 'worker', 'runtime', 'service', 'login', 'login-profile', 'login-recovery', 'humanize', 'sessions', 'proxy-list', '2captcha', 'captcha-types', 'captcha-page', 'challenge', 'budget'].map(x => `opencode-browser-${x}.mjs`).concat('opencode-playwright-mcp.mjs', 'browser-profiles.mjs', 'browser-sessions.mjs', 'browser-budget.mjs');
+const runtimeNames = ['state', 'health', 'components', 'routing', 'scope', 'authority', 'native', 'worker', 'runtime', 'service', 'login', 'login-profile', 'login-recovery', 'login-attachment', 'login-live', 'login-candidate', 'login-verification', 'humanize', 'sessions', 'proxy-list', '2captcha', 'captcha-types', 'captcha-page', 'challenge', 'budget'].map(x => `opencode-browser-${x}.mjs`).concat('opencode-playwright-mcp.mjs', 'browser-profiles.mjs', 'browser-sessions.mjs', 'browser-budget.mjs');
 const oldName = 'cuddly-winner-browser';
 const newName = 'prometheus-browser';
 function fixture(t) {
@@ -50,6 +50,22 @@ function newerSource(f) {
   fs.appendFileSync(path.join(sourceRoot, 'scripts/opencode-browser-service.mjs'), '\n// New source revision.\n');
   return sourceRoot;
 }
+
+test('previous runtime cannot silently downgrade independently verified authentication', t => {
+  const f = fixture(t);
+  const old = newerSource(f);
+  const reader = path.join(old, 'scripts/opencode-browser-login-recovery.mjs');
+  fs.writeFileSync(reader, fs.readFileSync(reader, 'utf8').replace('export const LOGIN_HANDOFF_VERSION = 2;', ''));
+  f.run('install', { sourceRoot: old });
+  f.run('install');
+  saveState({ configDir: f.root, name: 'verified', origins: ['https://example.com'],
+    storageState: { cookies: [], origins: [] }, verification: { method: 'independent-restoration', distribution: 'chromium' } });
+  const file = path.join(f.root, 'prometheus-sessions/verified.json');
+  const before = fs.readFileSync(file);
+  assert.throws(() => f.run('restore-previous'), /cannot read verified native-login/);
+  assert.equal(fs.readFileSync(file).equals(before), true);
+  assert.deepEqual(f.run('status').drift, []);
+});
 
 test('fresh install owns only its runtime, V2 registration, rule, and human-invoked command', t => {
   const f = fixture(t);

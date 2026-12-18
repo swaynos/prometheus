@@ -11,7 +11,7 @@ import { browserConfigFromEnv, validateBrowserConfig } from './opencode-browser-
 import { hasActiveSessionOwners } from './opencode-browser-sessions.mjs';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const files = ['state', 'health', 'components', 'routing', 'scope', 'authority', 'native', 'worker', 'runtime', 'service', 'login', 'login-profile', 'login-recovery', 'humanize', 'sessions', 'proxy-list', '2captcha', 'captcha-types', 'captcha-page', 'challenge', 'budget'].map(x => `opencode-browser-${x}.mjs`).concat('opencode-playwright-mcp.mjs', 'browser-profiles.mjs', 'browser-sessions.mjs', 'browser-budget.mjs');
+const files = ['state', 'health', 'components', 'routing', 'scope', 'authority', 'native', 'worker', 'runtime', 'service', 'login', 'login-profile', 'login-recovery', 'login-attachment', 'login-live', 'login-candidate', 'login-verification', 'humanize', 'sessions', 'proxy-list', '2captcha', 'captcha-types', 'captcha-page', 'challenge', 'budget'].map(x => `opencode-browser-${x}.mjs`).concat('opencode-playwright-mcp.mjs', 'browser-profiles.mjs', 'browser-sessions.mjs', 'browser-budget.mjs');
 const inventory = [...files, 'rules/resource-selection.md', 'docs/RESOURCE-SELECTION.md', 'docs/BROWSER-ROUTING.md', 'docs/BROWSER-OPERATIONS.md', 'docs/BROWSER-2CAPTCHA.md', 'docs/BROWSER-SHOPPING-WORKFLOW.md', '.env.example', 'proxies.txt.example', 'package.json', 'package-lock.json'];
 const historical = new Set([...inventory, 'docs/BROWSER-MIGRATION.md']);
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -362,6 +362,25 @@ export function profile(operation, { root, migrate = false, quiescent = false, d
       safeRoot(savedRuntime);
       for (const item of checkpoint.previous.files) {
         if (!matches(path.join(savedRuntime, item.name), item.after)) throw new Error('Previous runtime checkpoint has changed');
+      }
+      const recoveryRoot = path.join(root, 'prometheus-login-recovery');
+      if (stat(recoveryRoot)) privateDirectory(recoveryRoot);
+      const currentHandoffs = stat(recoveryRoot) && fs.readdirSync(recoveryRoot).some(attempt => {
+        privateDirectory(path.join(recoveryRoot, attempt));
+        const journal = path.join(recoveryRoot, attempt, 'attempt.json');
+        if (!regular(journal)) return false;
+        const record = JSON.parse(fs.readFileSync(journal, 'utf8'));
+        return record.handoffVersion === 2 || Object.hasOwn(record, 'candidateHash');
+      });
+      const sessionsRoot = path.join(root, 'prometheus-sessions');
+      const verifiedSessions = stat(sessionsRoot) && fs.readdirSync(sessionsRoot).filter(name => name.endsWith('.json')).some(name => {
+        const file = path.join(sessionsRoot, name);
+        return regular(file) && JSON.parse(fs.readFileSync(file, 'utf8')).verification?.method === 'independent-restoration';
+      });
+      const recoveryReader = path.join(savedRuntime, 'opencode-browser-login-recovery.mjs');
+      const liveCompatible = regular(recoveryReader) && fs.readFileSync(recoveryReader, 'utf8').includes('export const LOGIN_HANDOFF_VERSION = 2;');
+      if ((currentHandoffs || verifiedSessions) && !liveCompatible) {
+        throw new Error('Previous runtime cannot read verified native-login sessions or candidates; state preserved');
       }
       const registryFile = path.join(root, 'prometheus-proxy-sessions', 'registry.json');
       if (regular(registryFile)) {
