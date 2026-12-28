@@ -9,8 +9,8 @@ import { promisify } from 'node:util';
 export const packageRoot = path.resolve(import.meta.dirname, '../..');
 const exec = promisify(execFile);
 
-export async function isolated(t, { handler, packed = false, projectSkills = {}, environment = {} } = {}) {
-  const base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'prometheus-native-'));
+export async function isolated(t, { handler, packed = false, projectSkills = {}, environment = {}, tempRoot = os.tmpdir() } = {}) {
+  const base = fs.mkdtempSync(path.join(fs.realpathSync(tempRoot), 'prometheus-native-'));
   const root = fs.mkdirSync(path.join(base, 'project'), { recursive: true });
   const home = fs.mkdirSync(path.join(base, 'home'), { recursive: true });
   const config = fs.mkdirSync(path.join(home, 'config'), { recursive: true });

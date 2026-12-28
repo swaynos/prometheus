@@ -1,5 +1,6 @@
 // Manual native-consent qualification. No real credentials, public websites,
-// automatic permission approval, screenshots, recording, or personal Chrome.
+// automatic permission approval, recording, or personal Chrome. Production
+// identity review uses private local screenshots and a human-only system dialog.
 // Run only when the human is ready to operate Chrome's native controls.
 import fs from "node:fs";
 import os from "node:os";
@@ -8,7 +9,7 @@ import https from "node:https";
 import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
-import { X509Certificate, createHash, createHmac, randomUUID } from "node:crypto";
+import { X509Certificate, createHash, randomUUID } from "node:crypto";
 
 if (!process.argv.includes("--authorize-native-demo")) throw new Error("explicit --authorize-native-demo required");
 if (process.platform !== "darwin") throw new Error("native settings handoff is qualified on macOS only");
@@ -26,7 +27,7 @@ execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyo
   "-days", "1", "-subj", "/CN=127.0.0.1"], { stdio: "ignore" });
 const pin = createHash("sha256").update(new X509Certificate(fs.readFileSync(cert)).publicKey
   .export({ type: "spki", format: "der" })).digest("base64");
-let firstDocument, originalDocumentPreserved = false, child, accountChecks = 0;
+let firstDocument, originalDocumentPreserved = false, child;
 const server = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (request, response) => {
   const authenticated = (request.headers.cookie || "").includes("synthetic-login=valid");
   if (request.url === "/private") {
@@ -44,7 +45,7 @@ const server = https.createServer({ key: fs.readFileSync(key), cert: fs.readFile
   response.writeHead(200, { "Content-Type": "text/html" });
   response.end(`<!doctype html><title>Prometheus native handoff qualification</title>
     <button id="login-control" ${authenticated ? "hidden" : ""} onclick="sessionStorage.setItem('synthetic-memory','present'); location.href='/login'">Sign in (local demo)</button>
-    <button id="account-menu" hidden>Account</button><p id="private-task" hidden>Private local fixture access</p>
+    <button id="account-menu" hidden>Account: Local demo account</button><p id="private-task" hidden>Private local fixture access</p>
     <script>window.originalDocument=${JSON.stringify(nonce)};
     if (${authenticated} && sessionStorage.getItem('synthetic-memory')==='present') {
       document.querySelector('#account-menu').hidden=false; document.querySelector('#private-task').hidden=false;
@@ -65,32 +66,32 @@ await helper.serveProtectedLogin({
   configDir: root, name: "site", url: `${origin}/`, origins: [origin], browser: config, captureSessionStorage: true,
 }, {
   chromium: engine,
-  startProtectedLogin: options => startProtectedLogin(options, {
-    spawn: (executable, args, options) => {
-      child = spawn(executable, [...args, `--ignore-certificate-errors-spki-list=${pin}`], options);
-      return child;
-    },
-  }),
-  observeLoginAccount: async (page, { identityKey }) => {
-    accountChecks++;
-    const state = await page.evaluate(async () => {
-      const response = await fetch("/private", { signal: AbortSignal.timeout(5000) });
-      return { authenticated: response.status === 200 && sessionStorage.getItem("synthetic-memory") === "present",
-        nonce: window.originalDocument, accountMenu: Boolean(document.querySelector("#account-menu")?.getClientRects().length) };
+  startProtectedLogin: async options => {
+    const profile = await startProtectedLogin(options, {
+      spawn: (executable, args, options) => {
+        child = spawn(executable, [...args, `--ignore-certificate-errors-spki-list=${pin}`], options);
+        return child;
+      },
     });
-    if (state.nonce === firstDocument) originalDocumentPreserved = true;
-    if (!state.authenticated || !state.accountMenu) return { state: "logged-out" };
-    return { state: "verified", accountDigest: createHmac("sha256", identityKey).update("synthetic-local-account").digest("hex") };
+    return { ...profile, captureLive: options => profile.captureLive({
+      ...options,
+      inspect: async context => {
+        const page = context.pages().find(page => page.url() === `${origin}/account`);
+        originalDocumentPreserved = Boolean(page && await page.evaluate(() => window.originalDocument) === firstDocument);
+        return options.inspect(context);
+      },
+    }) };
   },
 });
 console.log(JSON.stringify({ status: "awaiting-human", configDir: root, attempt,
-  instructions: "Click Sign in (local demo), leave Chrome open, then invoke complete for this exact configuration. Enable remote debugging and approve Chrome's native connection request when shown. No real credentials are used." }));
+  instructions: "Click Sign in (local demo), leave Chrome open, then invoke complete for this exact configuration. Enable remote debugging and approve Chrome's native connection request when shown. Compare the two private Preview images and answer the system account-verification dialog. No real credentials are used." }));
 const result = await helper.waitForLoginResult(root, "site");
 const sourceBrowserExited = Boolean(child && (child.exitCode !== null || child.signalCode !== null));
 const passed = result.status === "verified" && result.cleanupComplete && result.verification?.sameAccount === true &&
-  result.verification.distribution === "chromium" && originalDocumentPreserved && sourceBrowserExited && accountChecks === 2;
+  result.verification.distribution === "chromium" && result.verification.method === "local-human-account-comparison" &&
+  originalDocumentPreserved && sourceBrowserExited;
 const report = { status: passed ? "pass" : "fail", workerStatus: result.status, verification: result.verification,
-  originalDocumentPreserved, accountChecks, sourceBrowserExited,
+  originalDocumentPreserved, sourceBrowserExited, productionVerifier: true,
   realCredentialsUsed: false, nativeApprovalAutomated: false, runtime };
 fs.writeFileSync(path.join(root, "qualification-result.json"), JSON.stringify(report, null, 2), { mode: 0o600 });
 console.log(JSON.stringify(report));

@@ -13,6 +13,8 @@ Safeguards always apply. Announce backend, mode, and session changes. Tools sele
 
 Managed tasks use headless bundled full Chromium and applicable saved authentication unless anonymous access is requested. Infer login from task and site. Positive logged-out evidence permits native-consented Chrome fallback; `--auto` never overrides denials. Interactive tasks are unsupported. Human login uses dedicated ordinary Chrome without debugging. After confirmation, keep Chrome open. Native approval permits post-login attachment. Capture, disconnect, verify independent same-account access, then publish and release Chrome. Never require quitting for handoff.
 
+Human-only verification.
+
 Before `prometheus-browser` actions, read `../docs/RESOURCE-SELECTION.md` relative to this rule. Its tool procedures apply in all workflows; its managed mode and login procedures apply only to the default managed workflow.
 
 ## Shared safeguards

@@ -41,6 +41,11 @@ and revision examples.
 
 The optional managed browser runs separately from Prometheus goals. See the [browser operations guide](docs/BROWSER-OPERATIONS.md) for installation, configuration, and recovery.
 
+Managed login is site-independent. Qualification websites are test targets, not
+production eligibility rules. Independent restoration checks preserve origin
+isolation; uncertain account identity requires a private local human comparison
+before authentication can be published.
+
 - [Browser reference](docs/RESOURCE-SELECTION.md): settings, tools, login, and transfers.
 - [Proxy setup](docs/BROWSER-OPERATIONS.md#proxy-setup-and-session-lifecycle): optional session-based routing.
 - [CAPTCHA integration](docs/BROWSER-2CAPTCHA.md): optional paid solving, policy, and accounting. Each paid call requires explicit authorization.

@@ -5,7 +5,7 @@ import { observeAuthenticationComponents, normalizeAuthenticationComponents } fr
 
 export const HEALTH_CONTEXT_VERSION = 1;
 const SNAPSHOT_KIND = "dom-health-snapshot-v1";
-const DEFAULT_CAPTURE_TIMEOUT_MS = 2500;
+export const DEFAULT_CAPTURE_TIMEOUT_MS = 2500;
 const MAX_LANDMARKS = 15;
 const MAX_CONTROLS = 40;
 const MAX_HEADINGS = 10;
@@ -13,8 +13,8 @@ const MAX_ELEMENT_SELECTORS = 50;
 const MAX_SIGNAL_SELECTORS = 10;
 const MAX_URL_PATHS = 5;
 
-const POSITIVE_AUTH_RE = /account|profile|member|avatar|logout|log-?out|sign-?out|signout|(?:^|[^a-z])user(?:[^a-z]|$)/i;
-const NEGATIVE_AUTH_RE = /password|login|log-?in|sign-?in|signin|auth|sso|register|signup|sign-?up|forgot/i;
+const POSITIVE_AUTH_RE = /account|profile|member|avatar|logout|log[-\s]?out|sign[-\s]?out|signout|(?:^|[^a-z])user(?:[^a-z]|$)/i;
+const NEGATIVE_AUTH_RE = /password|login|log[-\s]?in|sign[-\s]?in|signin|auth|sso|register|signup|sign[-\s]?up|forgot/i;
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)?\b/g;
@@ -431,18 +431,39 @@ export async function captureAuthenticationSnapshot(page, approvedOrigins = [], 
         const visible = element => Boolean(element && !element.closest('[hidden], [aria-hidden="true"]') &&
           element.getClientRects().length && getComputedStyle(element).visibility !== "hidden" &&
           getComputedStyle(element).display !== "none");
-        const definitions = [
-          ["#account-menu", "Account"], ["#login-control", "Log in"], ["#login-button", "Log in"],
-          ["#navbar-settings", "Account"], ["#nav-settings", "Account"], ["#nav-logout", "Log out"],
-          ['[data-testid="accounts-profile-button"]', "Account"],
-          ['[data-testid="profile-button"]', "Account"], ['[data-testid="user-menu-button"]', "Account"],
-          ['[data-testid="login-button"]', "Log in"],
-          ['[aria-label="Open profile menu"]', "Account"], ['[aria-label="Open user menu"]', "Account"],
-          ['a[href="/auth/login"]', "Log in"], ['input[type="password"]', ""],
-        ];
-        const controls = definitions.filter(([selector]) => [...document.querySelectorAll(selector)].some(visible))
-          .map(([selector, label]) => ({ tag: selector.startsWith("input") ? "input" : "button", selector, label }));
-        return { approvedOrigin: true, url: `${location.origin}/`, hasAuthForm: controls.some(control => control.selector === 'input[type="password"]'),
+         // Discover semantic controls without qualification-site selectors, API
+         // endpoints, private labels, or account identifiers in saved health.
+         const selectorFor = element => {
+           // Keep only wholly generic IDs. A prefix like profile-Jane or
+           // account-123 is not safe metadata; unfamiliar IDs use structural
+           // selectors instead, without affecting website eligibility.
+           if (element.id.length <= 80 && element.id.split(/[-_]/).every(part =>
+             /^(accounts?|profile|menu|user|login|logout|log|in|out|nav|navbar|button|control|settings|open)$/i.test(part))) {
+             return `#${CSS.escape(element.id)}`;
+           }
+           const parts = [];
+           for (let node = element; node && node !== document.documentElement; node = node.parentElement) {
+             const tag = node.tagName.toLowerCase();
+             const siblings = [...node.parentElement.children].filter(child => child.tagName === node.tagName);
+             parts.unshift(`${tag}:nth-of-type(${siblings.indexOf(node) + 1})`);
+           }
+           return `html > ${parts.join(" > ")}`;
+         };
+         const controls = [];
+         for (const element of document.querySelectorAll('button, a, [role="button"], input[type="password"]')) {
+           if (!visible(element)) continue;
+           if (element.matches('input[type="password"]')) {
+             controls.push({ tag: "input", selector: 'input[type="password"]', label: "" });
+             continue;
+           }
+           const text = `${element.getAttribute("aria-label") || ""} ${element.textContent || ""}`.trim();
+           const label = /\b(log\s*out|sign\s*out)\b/i.test(text) ? "Log out"
+             : /\b(log\s*in|sign\s*in)\b/i.test(text) ? "Log in"
+             : /\b(account|profile|user menu|settings)\b/i.test(text) ? "Account" : null;
+           if (label) controls.push({ tag: element.tagName.toLowerCase(), selector: selectorFor(element), label });
+           if (controls.length >= 40) break;
+         }
+         return { approvedOrigin: true, url: `${location.origin}${location.pathname}`, hasAuthForm: controls.some(control => control.selector === 'input[type="password"]'),
           title: "", headings: [], landmarks: [], controls, elementSelectors: controls.map(control => control.selector),
           authenticationComponents: [
             ...(controls.some(control => control.label === "Log in") ? ["login-control"] : []),

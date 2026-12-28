@@ -42,7 +42,7 @@ const configuredDenialTtl = Number(process.env.PROMETHEUS_BROWSER_DENIAL_TTL_MS 
 const DENIAL_TTL_MS = Number.isFinite(configuredDenialTtl) && configuredDenialTtl > 0 ? Math.floor(configuredDenialTtl) : 15 * 60 * 1000;
 const STATE_NAMES = (process.env.PROMETHEUS_BROWSER_STATES || "").split(",").map((s) => s.trim()).filter(Boolean);
 
-const SERVER_INFO = { name: "prometheus-browser", version: "1.1.0" };
+const SERVER_INFO = { name: "prometheus-browser", version: "1.1.1" };
 const PROTOCOL_VERSION = "2024-11-05";
 const SESSION_CONFIG = { humanize: Boolean(TASK_CONFIG.humanize) };
 const resolveHumanize = (toolArg) => typeof toolArg === "boolean" ? toolArg : Boolean(SESSION_CONFIG.humanize);

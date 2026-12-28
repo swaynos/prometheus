@@ -3,15 +3,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-export const LOGIN_HANDOFF_VERSION = 2;
+import { publicFailure, diagnosticFields } from "./opencode-browser-login-diagnostics.mjs";
+export const LOGIN_HANDOFF_VERSION = 3;
 
 const attemptID = value => typeof value === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
 const statuses = new Set(["opening", "awaiting-user", "capturing", "saved", "not-captured", "cancelled", "capture-failed",
   "handoff-running", "verified", "recovery-required"]);
-const phases = new Set(["reference-launch", "reference-context", "reference-navigation", "reference-snapshot",
-  "capture", "capture-launch", "capture-context", "capture-navigation", "capture-readiness", "state-extraction",
-  "publication", "proxy-binding", "receipt", "cleanup", "attachment", "verification"]);
-const codes = new Set(["interrupted", "timeout", "http_denied", "launch_failed", "operation_failed"]);
 function directory(file, create = false) {
   if (create) fs.mkdirSync(file, { mode: 0o700 });
   const stat = fs.lstatSync(file);
@@ -43,9 +40,8 @@ export function readLoginAttempt(root, attempt) {
       !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value.name) || !statuses.has(value.status) ||
       !["active", "retained", "discarded", "transferred", "released"].includes(value.ownership) ||
       typeof value.captureConsumed !== "boolean" ||
-      value.failure && (!phases.has(value.failure.phase) || !codes.has(value.failure.code) ||
-        value.failure.httpStatus !== undefined && (!Number.isInteger(value.failure.httpStatus) ||
-          value.failure.httpStatus < 400 || value.failure.httpStatus > 599))) throw new Error("invalid login recovery journal");
+      value.failure && !publicFailure(value.failure) ||
+      value.cleanupFailure && !publicFailure(value.cleanupFailure)) throw new Error("invalid login recovery journal");
   return value;
 }
 export function writeLoginAttempt(root, attempt, updates) {
@@ -57,7 +53,8 @@ export function writeLoginAttempt(root, attempt, updates) {
   try {
     const existing = fs.lstatSync(file, { throwIfNoEntry: false }) ? readLoginAttempt(root, attempt) : null;
     if (existing?.captureConsumed && updates.captureConsumed === false) throw new Error("capture authorization cannot be reset");
-    const value = { version: 1, createdAt: new Date().toISOString(), ...existing, ...updates, attempt };
+    const value = { version: 1, createdAt: new Date().toISOString(), ...existing, ...updates, attempt,
+      handoffVersion: LOGIN_HANDOFF_VERSION };
     const descriptor = fs.openSync(temporary, "wx", 0o600);
     try { fs.writeFileSync(descriptor, JSON.stringify(value)); fs.fsyncSync(descriptor); }
     finally { fs.closeSync(descriptor); }
@@ -117,14 +114,10 @@ export function publicLoginAttempt(value) {
     ownership: value.ownership, captureConsumed: value.captureConsumed,
     profileRetained: value.ownership === "retained",
     cleanupComplete: value.cleanupComplete === true,
-    ...(value.phase ? { phase: value.phase } : {}),
     ...(value.verification ? { verification: { state: value.verification.state, distribution: value.verification.distribution,
       sameAccount: value.verification.sameAccount === true } } : {}),
     ...(typeof value.statePublished === "boolean" ? { statePublished: value.statePublished } : {}),
-    ...(value.failure ? { failure: {
-      phase: value.failure.phase, code: value.failure.code,
-      ...(Number.isInteger(value.failure.httpStatus) ? { httpStatus: value.failure.httpStatus } : {}),
-    } } : {}),
+    ...diagnosticFields(value),
   };
 }
 export function listLoginAttempts(root, name) {

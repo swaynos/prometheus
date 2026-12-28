@@ -7,6 +7,7 @@ import { BrowserWorker } from "./opencode-browser-worker.mjs";
 import { FallbackAuthority, FALLBACK_PERMISSION } from "./opencode-browser-authority.mjs";
 import { startLogin, validateStartArgs, loginCommand, readProtectedResult, waitForLoginResult } from "./opencode-browser-login.mjs";
 import { readLoginAttempt } from "./opencode-browser-login-recovery.mjs";
+import { startupDiagnostic } from "./opencode-browser-login-diagnostics.mjs";
 
 export async function executeNativeLogin(input, context, { configDir, authority, nodeExecutable = process.execPath, start = startLogin, command = loginCommand } = {}) {
   if (!context.sessionID || context.signal?.aborted) throw new Error("native login ownership unavailable");
@@ -18,6 +19,7 @@ export async function executeNativeLogin(input, context, { configDir, authority,
     // Legacy launcher preferences must never enable automation before sign-in.
     const result = await start({ ...options, browser: { ...options.browser, routing: "managed" },
       nativeSessionID: context.sessionID, nativeCapability }, {
+      signal: context.signal,
       // Compiled OpenCode is Bun. Its --smol/--user-agent flags are not Node
       // flags; neither those flags nor Bun's binary IPC format may cross over.
       fork: (file, args, options) => fork(file, args, {
@@ -30,11 +32,21 @@ export async function executeNativeLogin(input, context, { configDir, authority,
     }
     return result;
   }
-  const receipt = readProtectedResult(configDir, input.name);
+  let receipt, journal;
+  try {
+    receipt = readProtectedResult(configDir, input.name);
+    if (receipt) journal = readLoginAttempt(configDir, receipt.attempt);
+  } catch {
+    throw new Error("login attempt metadata unavailable; inspect ownership before proceeding");
+  }
   if (!receipt) throw new Error("no owned login attempt");
-  const journal = readLoginAttempt(configDir, receipt.attempt);
-  if (journal.nativeSessionID !== context.sessionID || !journal.nativeCapability) throw new Error("login attempt belongs to another conversation");
+  if (journal.name !== input.name || journal.nativeSessionID !== context.sessionID || !journal.nativeCapability) throw new Error("login attempt belongs to another conversation");
   if (!["complete", "status", "cancel", "preserve"].includes(input.action)) throw new Error("unknown native login action");
+  if (input.action === "status") {
+    if (receipt.failure?.operation) return receipt;
+    const recorded = startupDiagnostic(journal, receipt.attempt);
+    if (receipt.status === "opening" && recorded) return { name: input.name, ...recorded };
+  }
   if (receipt.cleanupComplete === true &&
       ["verified", "recovery-required", "cancelled", "capture-failed"].includes(receipt.status)) return receipt;
   const request = { sessionID: context.sessionID, capability: journal.nativeCapability };

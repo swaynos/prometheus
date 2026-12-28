@@ -45,6 +45,13 @@ jobs:
           tests/integration/documentation.test.mjs
       - name: Install virtual display dependencies
         run: sudo apt-get update && sudo apt-get install -y xvfb xauth
+      - name: Production generic login regression (no substituted account verifier)
+        if: matrix.mode == 'headless'
+        run: >-
+          node --test --test-concurrency=1 --test-timeout=300000
+          tests/integration/browser_login_live.test.mjs
+          tests/integration/browser_login_verification.test.mjs
+          tests/integration/browser_login_identity.test.mjs
       - name: Headless proxy fixtures and session diagnostics
         if: matrix.mode == 'headless'
         run: node --test --test-timeout=300000 tests/integration/browser_proxy_list.test.mjs tests/integration/browser_sessions.test.mjs tests/integration/browser_proxy.test.mjs tests/integration/browser_background_denial.test.mjs

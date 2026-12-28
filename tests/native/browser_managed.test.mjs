@@ -44,7 +44,9 @@ function browsersRoot() {
 
 async function setup(t, fixture, { installed = false, handler } = {}) {
   const steps = new Map();
-  const h = await isolated(t, { handler: handler || (input => {
+  // The full installed config path must fit macOS's 103-byte Unix socket limit.
+  const h = await isolated(t, { tempRoot: installed && process.platform === "darwin" ? "/private/tmp" : undefined,
+    environment: installed ? { PLAYWRIGHT_BROWSERS_PATH: browsersRoot() } : {}, handler: handler || (input => {
     const conversation = ["Fallback route A again", "Fallback route B", "Authenticated route B", "Denied fallback route B"]
       .find(marker => promptText(input).includes(marker)) || "route-a";
     const step = steps.get(conversation) || 0;
@@ -198,6 +200,45 @@ test("actual native login tool scopes candidate fallback and never exposes priva
   t.diagnostic("Actual OpenCode login tool requested candidate-scoped native permission before admission; private worker capability was not exposed.");
 });
 
+test("installed native login reports local TLS preparation failure through real OpenCode", {
+  timeout: 90000, skip: process.platform !== "darwin",
+}, async t => {
+  const fixture = await managedFixture(t);
+  // The fixture speaks plain HTTP on an owned loopback port. A TLS handshake
+  // cannot succeed or open a human login; no remote site or credentials involved.
+  const origin = fixture.origin.replace("http:", "https:");
+  const name = "tls-fixture";
+  let step = 0;
+  const h = await setup(t, fixture, { installed: true, handler: input => {
+    if (step++ === 0) return tool(input, callName("login"), { action: "start", name, url: `${origin}/private?token=secret-marker`, origins: [origin] });
+    if (step === 2) return tool(input, callName("login"), { action: "status", name });
+    return { text: "Fixture complete." };
+  } });
+  const session = await h.create();
+  await h.request(`/api/session/${session.id}/prompt`, { text: "Check isolated login failure and inspect the same attempt." });
+  await h.wait(session.id);
+  const [start, status] = await toolParts(h, session);
+  assert.equal(start.state.status, "error");
+  assert.equal(status.state.status, "completed", JSON.stringify([start.state.error, status.state.error]));
+  const attempts = listLoginAttempts(h.config, name);
+  assert.equal(attempts.length, 1);
+  const journal = readLoginAttempt(h.config, attempts[0].attempt);
+  assert.equal(journal.failure.reason, "tls_failed");
+  assert.equal(journal.failure.operation, "page_goto");
+  assert.equal(journal.browserPID, undefined);
+  assert.equal(journal.captureConsumed, false);
+  assert.equal(journal.statePublished, false);
+  assert.equal(journal.cleanupComplete, true);
+  for (const output of [start.state.error, status.state.content]) {
+    const text = JSON.stringify(output).replaceAll('\\"', '"');
+    for (const field of [journal.attempt, "page_goto", "tls_failed", "inspect_tls", "timeoutMs", "elapsedMs",
+      '"humanLoginStarted":false', '"statePublished":false', '"cleanupComplete":true']) assert.ok(text.includes(field), field);
+    assert.doesNotMatch(text, /secret-marker|127\.0\.0\.1|private\?|inspect the private attempt receipt/);
+    assert.ok(!text.includes(journal.nativeCapability));
+  }
+  t.diagnostic(`Installed plugin, OpenCode native start error: ${JSON.stringify(start.state.error)}`);
+});
+
 test("actual native login start runs the Node helper and stops unsupported preparation before human work", { timeout: 60000 }, async t => {
   const fixture = await managedFixture(t);
   let called = false;
@@ -217,7 +258,7 @@ test("actual native login start runs the Node helper and stops unsupported prepa
   const attempts = listLoginAttempts(fixture.root, "unsupported");
   assert.equal(attempts.length, 1, JSON.stringify(parts));
   const journal = readLoginAttempt(fixture.root, attempts[0].attempt);
-  assert.equal(journal.handoffVersion, 2, "actual Node helper, not the compiled OpenCode executable, initialized the attempt");
+  assert.equal(journal.handoffVersion, 3, "actual Node helper, not the compiled OpenCode executable, initialized the attempt");
   assert.equal(journal.nativeSessionID, session.id);
   assert.equal(journal.cleanupComplete, true);
   assert.equal(journal.captureConsumed, false);

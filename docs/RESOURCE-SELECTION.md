@@ -219,6 +219,15 @@ Keep [shopping action boundaries](BROWSER-SHOPPING-WORKFLOW.md) separate from lo
    node "$HOME/.config/opencode/prometheus-browser/opencode-browser-login.mjs" start --config-dir "$HOME/.config/opencode" --name site --url https://example.com/ --origin https://example.com
    ```
 
+   Continue only on `awaiting-user`. If `start` fails, read the attempt ID,
+   `failure.operation`, `failure.reason` and `nextAction` in the error. For
+   example, `reference-navigation/inspect_denial` with `context_destroyed`
+   means the check lost its page context; it does not establish a denial or
+   a failed navigation. Use `browser_login` with `action: "status"` and the
+   same name in the originating conversation to inspect the recorded outcome.
+   Do not retry automatically, bypass a route or ask for sign-in on failure.
+   See [preparation diagnostics](BROWSER-OPERATIONS.md#protected-login-preparation-failures).
+
 4. Ask the user to log in, **leave the dedicated window open**, and confirm completion once.
     End the turn.
     Do not poll or set a human deadline.
@@ -245,8 +254,14 @@ Keep [shopping action boundaries](BROWSER-SHOPPING-WORKFLOW.md) separate from lo
     document. It captures a private candidate and disconnects, leaving Chrome
     open while a fresh headless browser verifies the same account. `verified`
     means restoration passed and verified authentication was published.
-    Current trusted account checks cover ChatGPT and Roblox. Unsupported checks
-    stop safely. Native settings-tab delivery is qualified on macOS only.
+    Login eligibility is site-independent. Generic restoration checks do not
+    establish identity: macOS opens private source/restored images in Preview
+    and a separate human-only account comparison dialog. Confirm only when both
+    images show the same account and intended protected resource. Unclear
+    identity, mismatches and denials never publish authentication. Do not answer
+    or automate that dialog; `--auto` and tool approvals cannot replace it.
+    Native settings-tab delivery is qualified on macOS only; the revised local
+    identity-review ceremony still requires manual release qualification.
 
     Failure preserves the original active browser, candidate, previous saved
     authentication, and proxy ownership. Do not automatically retry, close

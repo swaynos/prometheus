@@ -40,7 +40,8 @@ actions. Start requires explicit authorization for the named site. It collects
 an isolated logged-out reference before launching ordinary installed Chrome.
 A denied reference stops preparation before asking the human to sign in.
 
-Ask the human to finish sign-in, leave Chrome open, and reply `done` once.
+Ask the human to finish sign-in, open the intended protected page, make account
+identity visible if possible, leave Chrome open, and reply `done` once.
 No debugger, page observation, screenshots, or recording operates during human
 sign-in. After confirmation, the worker opens
 `chrome://inspect/#remote-debugging` in its exact owned Chrome process. On macOS,
@@ -59,10 +60,30 @@ or replace the authenticated document.
 
 Capture creates an owner-only candidate under the attempt's private recovery
 directory. Normal state lookup cannot select it. The client disconnects without
-closing the original browser. Fresh headless bundled Chromium must establish
-authenticated-only access and the same account using a trusted read-only site
-check. Current account checks cover ChatGPT and Roblox; unsupported websites
-remain inconclusive rather than accepting DOM changes as account proof.
+closing the original browser. Fresh headless bundled Chromium checks restored
+authentication against the sanitized protected destination, not an assumed
+website homepage. Any authorized HTTPS website is eligible; no qualification-site
+registration or site-specific account endpoint is required.
+
+Generic DOM differences are authentication evidence, never proof of identity.
+After restoration, macOS opens two private local images in
+Preview: the source account and the independently restored account. A separate
+system dialog asks the human to confirm the same account and intended protected
+resource. Hidden or unclear identity requires **Cannot verify**; **Different
+account** blocks publication. Neither ordinary tool approval nor `--auto` can
+answer this dialog. Review expires after five minutes. Other platforms remain
+inconclusive until their native human handoff and identity review are qualified.
+Private images never enter model output. Temporary review files are deleted
+after the dialog; an unresolved private candidate may retain its source image.
+If structural evidence is absent (for example, unfamiliar UI vocabulary), the
+human must positively establish both protected access and identity. Conflicting
+signals, visible authentication forms, logged-out references and denials cannot
+be overridden this way. Unknown UI labels must not become website restrictions.
+
+Verification guards every main-document redirect hop using a separate Chromium
+interception session, blocks additional top-level popup documents and disables
+service workers in the fresh verification context. A redirect to an unapproved
+origin reports `origin_scope_violation` without sending a request there.
 
 Positive logged-out evidence can request candidate-scoped native OpenCode
 permission for installed headless Chrome. `--auto` and explicit-denial behavior
@@ -221,6 +242,12 @@ Automated live-worker fixtures simulate the human launch and Chrome permission
 approval. Separate real Chrome tests qualify exact-PID settings delivery and
 CDP disconnection with a synthetic startup debugging endpoint. Neither proves
 that the human-approved native connection ceremony passed.
+
+The generic restoration regressions use randomized unfamiliar HTTPS origins and
+the production verifier. Only human launch, native consent and the local human
+identity response are simulated. The manual harness below uses the production
+verifier and real local identity review; do not inject a qualification-specific
+account verifier as release evidence.
 
 Before a live-site trial, use an isolated installed runtime for the controlled
 native-consent demonstration. Do not start it until the human is ready:

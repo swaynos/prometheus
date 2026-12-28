@@ -15,7 +15,7 @@ import { saveState } from '../../scripts/opencode-browser-state.mjs';
 
 const repo = path.resolve(import.meta.dirname, '../..');
 const moduleURL = pathToFileURL(path.join(repo, 'scripts/browser-profile.mjs')).href;
-const runtimeNames = ['state', 'health', 'components', 'routing', 'scope', 'authority', 'native', 'worker', 'runtime', 'service', 'login', 'login-profile', 'login-recovery', 'login-attachment', 'login-live', 'login-candidate', 'login-verification', 'humanize', 'sessions', 'proxy-list', '2captcha', 'captcha-types', 'captcha-page', 'challenge', 'budget'].map(x => `opencode-browser-${x}.mjs`).concat('opencode-playwright-mcp.mjs', 'browser-profiles.mjs', 'browser-sessions.mjs', 'browser-budget.mjs');
+const runtimeNames = ['state', 'health', 'components', 'routing', 'scope', 'authority', 'native', 'worker', 'runtime', 'service', 'login', 'login-profile', 'login-recovery', 'login-attachment', 'login-live', 'login-candidate', 'login-verification', 'login-identity', 'login-diagnostics', 'humanize', 'sessions', 'proxy-list', '2captcha', 'captcha-types', 'captcha-page', 'challenge', 'budget'].map(x => `opencode-browser-${x}.mjs`).concat('opencode-playwright-mcp.mjs', 'browser-profiles.mjs', 'browser-sessions.mjs', 'browser-budget.mjs');
 const oldName = 'cuddly-winner-browser';
 const newName = 'prometheus-browser';
 function fixture(t) {
@@ -55,7 +55,7 @@ test('previous runtime cannot silently downgrade independently verified authenti
   const f = fixture(t);
   const old = newerSource(f);
   const reader = path.join(old, 'scripts/opencode-browser-login-recovery.mjs');
-  fs.writeFileSync(reader, fs.readFileSync(reader, 'utf8').replace('export const LOGIN_HANDOFF_VERSION = 2;', ''));
+  fs.writeFileSync(reader, fs.readFileSync(reader, 'utf8').replace('export const LOGIN_HANDOFF_VERSION = 3;', ''));
   f.run('install', { sourceRoot: old });
   f.run('install');
   saveState({ configDir: f.root, name: 'verified', origins: ['https://example.com'],
@@ -64,6 +64,23 @@ test('previous runtime cannot silently downgrade independently verified authenti
   const before = fs.readFileSync(file);
   assert.throws(() => f.run('restore-previous'), /cannot read verified native-login/);
   assert.equal(fs.readFileSync(file).equals(before), true);
+  assert.deepEqual(f.run('status').drift, []);
+});
+
+test('version-2 reader cannot downgrade new human-review journals, even after an older attempt', t => {
+  const f = fixture(t);
+  const old = newerSource(f);
+  const reader = path.join(old, 'scripts/opencode-browser-login-recovery.mjs');
+  fs.writeFileSync(reader, fs.readFileSync(reader, 'utf8').replace('export const LOGIN_HANDOFF_VERSION = 3;',
+    'export const LOGIN_HANDOFF_VERSION = 2;'));
+  f.run('install', { sourceRoot: old });
+  f.run('install');
+  write(path.join(f.root, 'prometheus-login-recovery/older/attempt.json'), { handoffVersion: 2 });
+  const journal = path.join(f.root, 'prometheus-login-recovery/newer/attempt.json');
+  write(journal, { handoffVersion: 3, failure: { phase: 'verification', code: 'account_mismatch' } });
+  const before = fs.readFileSync(journal);
+  assert.throws(() => f.run('restore-previous'), /cannot read verified native-login/);
+  assert.equal(fs.readFileSync(journal).equals(before), true);
   assert.deepEqual(f.run('status').drift, []);
 });
 

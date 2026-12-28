@@ -2,27 +2,30 @@
 // state-record locks. Failed handoffs retain the original Chrome and its route.
 import fs from "node:fs";
 import net from "node:net";
+import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { preparationFailure, startupDiagnostic } from "./opencode-browser-login-diagnostics.mjs";
 import { startProtectedLogin, installedChromeExecutable } from "./opencode-browser-login-profile.mjs";
 import { statMetadata } from "./opencode-browser-state.mjs";
-import { writeLoginAttempt } from "./opencode-browser-login-recovery.mjs";
+import { writeLoginAttempt, LOGIN_HANDOFF_VERSION } from "./opencode-browser-login-recovery.mjs";
 import { saveLoginCandidate, readLoginCandidate, stageVerifiedLoginCandidate, discardLoginCandidate } from "./opencode-browser-login-candidate.mjs";
-import { observeLoginAccount, verifyLoginCandidate, loginAccessDenied } from "./opencode-browser-login-verification.mjs";
-import { captureAuthenticationSnapshot, buildHealthContext, sanitizeHealthUrl } from "./opencode-browser-health.mjs";
+import { observeLoginAccount, verifyLoginCandidate, loginAccessDenied, loginFailure, classifyLoginError } from "./opencode-browser-login-verification.mjs";
+import { captureAuthenticationSnapshot, buildHealthContext, sanitizeHealthUrl, DEFAULT_CAPTURE_TIMEOUT_MS } from "./opencode-browser-health.mjs";
 import { taskRoleConfig } from "./opencode-browser-routing.mjs";
 import { browserLaunchOptions, browserContextOptions, assertBundledBrowserInstalled, createLocalProxyRelay } from "./opencode-browser-runtime.mjs";
 import { joinLoginHelper, verifySessionGeneration, publishBoundAuthRecord } from "./opencode-browser-sessions.mjs";
 
 export async function serveLiveLogin(opts, dependencies) {
   const { loginSocket, readProtectedResult, writeProtectedResult, readApprovedState, captureSessionStorage } = dependencies;
-  const { chromium } = dependencies.chromium ? dependencies : await import("playwright");
+  const { preparationSignal } = dependencies;
   const attempt = readProtectedResult(opts.configDir, opts.name)?.attempt ?? randomUUID();
+  if (opts.startupAttempt && opts.startupAttempt !== attempt) throw new Error("login attempt changed before startup");
   const expectedGeneration = statMetadata(opts.configDir, opts.name)?.generation ?? null;
   const server = net.createServer();
   const controller = new AbortController();
   let profile, lease, relay, activeOperation, confirmed = false, closed = false, resolutionStarted = false;
   let candidateHash, verification, fallbackScope;
-  let result = { name: opts.name, attempt, status: "opening", phase: "reference",
+  let result = { name: opts.name, attempt, status: "opening", phase: "preparation",
     authentication: "not_captured", captureConsumed: false, statePublished: false,
     profileRetained: false, cleanupComplete: false };
   const observeAccount = dependencies.observeLoginAccount || observeLoginAccount;
@@ -70,20 +73,59 @@ export async function serveLiveLogin(opts, dependencies) {
     process.removeListener("SIGTERM", interrupt);
     process.removeListener("SIGINT", interrupt);
   };
+  const deadline = performance.now() + Math.min(30000, opts.prepareUntil === undefined ? 30000 : opts.prepareUntil - Date.now());
+  let operation = "preflight", phase = "preparation", since = performance.now(), timeoutMs = 0, httpStatus;
+  let reference, primary, cleanupFailure;
+  const begin = (stage, step, limit = Infinity) => {
+    phase = stage;
+    operation = step;
+    if (result.phase !== stage) update({ phase });
+    since = performance.now();
+    timeoutMs = Math.max(0, Math.min(limit, Math.floor(deadline - since)));
+    if (!timeoutMs) throw loginFailure("deadline", stage);
+    preparationSignal?.throwIfAborted();
+    return timeoutMs;
+  };
+  const measure = error => preparationFailure(error, { phase, operation, timeoutMs, httpStatus,
+    elapsedMs: Math.round(performance.now() - since) });
+  // The watchdog is the last resort. Bound passive Playwright operations too;
+  // closing the reference browser cancels the outstanding work on expiry.
+  const bounded = async run => {
+    let timer, abort;
+    try {
+      return await Promise.race([run(), new Promise((_, reject) => {
+        abort = () => reject(preparationSignal.reason);
+        preparationSignal?.addEventListener("abort", abort, { once: true });
+        timer = setTimeout(() => reject(loginFailure("deadline", phase)), timeoutMs);
+      })]);
+    } finally {
+      clearTimeout(timer);
+      preparationSignal?.removeEventListener("abort", abort);
+    }
+  };
+  const cleanup = async (step, close) => {
+    const start = performance.now();
+    try { await close(); }
+    catch (error) {
+      cleanupFailure ??= preparationFailure(error, { phase: "cleanup", operation: step,
+        elapsedMs: Math.round(performance.now() - start), timeoutMs: 0 });
+    }
+  };
   writeLoginAttempt(opts.configDir, attempt, { name: opts.name, origins: opts.origins, expectedGeneration,
     ownership: "active", captureConsumed: false, cleanupComplete: false, status: "opening", workerPID: process.pid,
     nativeSessionID: opts.nativeSessionID ?? null, nativeCapability: opts.nativeCapability ?? null,
-    handoffVersion: 2, checkUrl: sanitizeHealthUrl(opts.url)?.url });
+    handoffVersion: LOGIN_HANDOFF_VERSION, checkUrl: sanitizeHealthUrl(opts.url)?.url });
   try {
+    begin("preparation", "preflight");
     if (!dependencies.startProtectedLogin && process.platform !== "darwin") {
-      throw new Error("native login handoff is not qualified on this platform; no human window was opened");
+      throw loginFailure("native_handoff_unavailable", "preparation");
     }
-    if (!dependencies.observeLoginAccount && !["https://chatgpt.com", "https://www.roblox.com"].includes(new URL(opts.url).origin)) {
-      throw new Error("trusted account verification is unavailable for this website; no human window was opened");
-    }
+    begin("reference-launch", "preflight");
+    const { chromium } = dependencies.chromium ? dependencies : await import("playwright");
     const config = taskRoleConfig(opts.browser, "task");
     assertBundledBrowserInstalled(chromium, config, "task");
     if (opts.browser.proxy) {
+      begin("reference-launch", "join_proxy");
       lease = await (dependencies.joinLoginHelper || joinLoginHelper)(opts.configDir, opts.browser,
         { session: opts.session, handoffId: opts.handoffId });
       relay = await (dependencies.createLocalProxyRelay || createLocalProxyRelay)({ server: lease.server, credentials: lease.credentials });
@@ -91,27 +133,43 @@ export async function serveLiveLogin(opts, dependencies) {
     }
     writeLoginAttempt(opts.configDir, attempt, { proxySession: opts.session ?? null, proxyGeneration: lease?.generation ?? null });
     // Reference traffic finishes BEFORE the human window exists.
-    const reference = await chromium.launch({ ...browserLaunchOptions(config, true), timeout: 30000,
+    reference = await chromium.launch({ ...browserLaunchOptions(config, true), timeout: begin("reference-launch", "launch_reference"),
       ...(relay ? { proxy: { server: relay.url } } : {}) });
-    let before = null;
-    try {
-      const context = await reference.newContext(browserContextOptions(config));
-      const page = await context.newPage();
-      const response = await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 30000 });
-      checkRoute();
-      if (await loginAccessDenied(page, response?.status())) {
-        // Stop before asking for human work. A denial is never a reference and
-        // never permission to navigate again in another browser.
-        update({ status: "capture-failed", phase: "reference-navigation",
-          failure: { phase: "reference-navigation", code: "http_denied", ...(response?.status() >= 400 ? { httpStatus: response.status() } : {}) } });
-        throw new Error("logged-out reference access denied; human login was not started");
-      }
-      before = await captureAuthenticationSnapshot(page, opts.origins);
-    } finally { await reference.close(); }
+    begin("reference-context", "create_context");
+    const context = await bounded(() => reference.newContext(browserContextOptions(config)));
+    begin("reference-context", "create_page");
+    const page = await bounded(() => context.newPage());
+    begin("reference-navigation", "page_goto");
+    const response = await bounded(() => page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: timeoutMs }));
+    const status = response?.status();
+    if (Number.isInteger(status) && status >= 100 && status <= 599) httpStatus = status;
+    begin("reference-navigation", "verify_route");
+    checkRoute();
+    begin("reference-navigation", "inspect_denial");
+    if (await bounded(() => loginAccessDenied(page, httpStatus))) {
+      // A denial is never permission to navigate again in another browser.
+      throw Object.assign(new Error("logged-out reference access denied; human login was not started"), { loginCode: "http_denied" });
+    }
+    begin("reference-snapshot", "capture_reference", DEFAULT_CAPTURE_TIMEOUT_MS);
+    const before = await bounded(() => captureAuthenticationSnapshot(page, opts.origins, timeoutMs));
+    httpStatus = undefined;
+    await cleanup("close_reference", () => reference.close());
+    reference = null;
+    if (cleanupFailure) {
+      primary = cleanupFailure;
+      cleanupFailure = undefined;
+      throw new Error("reference cleanup failed");
+    }
+    begin("human-launch", "launch_chrome");
     profile = await (dependencies.startProtectedLogin || startProtectedLogin)({
       configDir: opts.configDir, name: opts.name, attempt, url: opts.url, origins: opts.origins,
       executable: (dependencies.installedChromeExecutable || installedChromeExecutable)(), proxyServer: relay?.url,
     });
+    // Once Chrome is owned, finish opening the control socket even if a
+    // cancellation raced spawn. Native interruption now needs that socket.
+    operation = "open_control";
+    since = performance.now();
+    timeoutMs = Math.max(0, Math.floor(deadline - since));
     if (profile.identity) {
       const identity = profile.identity();
       writeLoginAttempt(opts.configDir, attempt, { browserPID: identity.pid, profileDirectory: identity.profileDir });
@@ -140,6 +198,8 @@ export async function serveLiveLogin(opts, dependencies) {
       verification = await (dependencies.verifyLoginCandidate || verifyLoginCandidate)({
         candidate, browserConfig: opts.browser, chromium, proxyServer: relay?.url,
         signal: controller.signal, distribution, observeAccount,
+        identityDirectory: path.join(opts.configDir, "prometheus-login-recovery", attempt),
+        ...(dependencies.reviewLoginIdentity ? { reviewIdentity: dependencies.reviewLoginIdentity } : {}),
       });
       checkRoute();
       update({ verification });
@@ -151,7 +211,10 @@ export async function serveLiveLogin(opts, dependencies) {
         update({ phase: "awaiting-fallback-approval" });
         return;
       }
-      fail("verification");
+      fail("verification", verification.reason === "off-approved-origin" ? "origin_scope_violation"
+        : verification.state === "account-mismatch" ? "account_mismatch"
+        : verification.state === "access-denied" ? "http_denied"
+        : verification.state === "logged-out" ? "authentication_not_restored" : "account_verification_inconclusive");
     };
     const handoff = async () => {
       try {
@@ -166,18 +229,24 @@ export async function serveLiveLogin(opts, dependencies) {
             const pages = context.pages().filter(page => {
               try { return opts.origins.includes(new URL(page.url()).origin); } catch { return false; }
             });
-            if (pages.length !== 1) throw new Error("authenticated tab is ambiguous");
+            update({ phase: "capture-readiness" });
+            if (pages.length !== 1) throw loginFailure("authentication_inconclusive", "capture-readiness");
             const page = pages[0];
             const account = await observeAccount(page, { identityKey });
-            if (account.state !== "verified") throw new Error("positive authenticated account evidence unavailable");
+            if (["access-denied", "logged-out"].includes(account.state)) {
+              throw loginFailure(account.state === "access-denied" ? "http_denied" : "authentication_not_restored", "capture-readiness");
+            }
             const after = await captureAuthenticationSnapshot(page, opts.origins);
+            if (!after || after.hasAuthForm) throw loginFailure("authentication_inconclusive", "capture-readiness");
             const health = buildHealthContext({ before, after, origins: opts.origins });
-            const checkUrl = `${new URL(page.url()).origin}/`;
-            if (!checkUrl) throw new Error("unsafe verification URL");
+            const checkUrl = sanitizeHealthUrl(page.url())?.url;
+            if (!checkUrl || !opts.origins.includes(new URL(checkUrl).origin)) throw loginFailure("authentication_inconclusive", "capture-readiness");
+            const sourceImage = account.state === "verified" ? undefined
+              : (await page.screenshot({ type: "png", timeout: 5000 })).toString("base64");
             const state = await readApprovedState(context, opts.origins);
             const sessionStorage = opts.captureSessionStorage ? await captureSessionStorage(page, opts.origins) : undefined;
             return { origins: opts.origins, storageState: state, sessionStorage, identityKey,
-              accountDigest: account.accountDigest, health, checkUrl };
+              accountDigest: account.accountDigest, sourceImage, health, checkUrl };
           },
         });
         const saved = saveLoginCandidate(opts.configDir, attempt, captured);
@@ -185,10 +254,9 @@ export async function serveLiveLogin(opts, dependencies) {
         writeLoginAttempt(opts.configDir, attempt, { candidateHash, candidateGeneration: saved.candidate.generation, checkUrl: captured.checkUrl });
         update({ phase: "candidate-saved", authentication: "candidate_unverified" });
         await verify();
-      } catch {
-        fail(result.phase === "releasing" ? "cleanup"
-          : result.phase === "verifying" || result.phase === "publication" ? "verification" : "attachment",
-          controller.signal.aborted ? "interrupted" : "operation_failed");
+      } catch (error) {
+        const failure = classifyLoginError(error, result.phase, controller.signal.aborted);
+        fail(failure.phase, failure.code);
       }
     };
     const socketPath = loginSocket(opts.configDir, opts.name);
@@ -241,8 +309,11 @@ export async function serveLiveLogin(opts, dependencies) {
             if (input.action !== "native-pending") {
               if (!fallbackScope || result.phase !== "awaiting-fallback-approval") throw new Error("no eligible candidate fallback");
               fallbackScope = null; // Admission is consumed before dispatch.
-              if (input.action === "native-denied") fail("verification");
-              else activeOperation = verify("chrome").catch(() => fail("verification"));
+              if (input.action === "native-denied") fail("verification", "approval_denied");
+              else activeOperation = verify("chrome").catch(error => {
+                const failure = classifyLoginError(error, result.phase, controller.signal.aborted);
+                return fail(failure.phase, failure.code);
+              });
             }
           } else if (input.action !== "pending") throw new Error("unknown login command");
           socket.end(JSON.stringify(result));
@@ -251,21 +322,37 @@ export async function serveLiveLogin(opts, dependencies) {
     });
     process.once("SIGTERM", interrupt);
     process.once("SIGINT", interrupt);
-    if (process.connected) process.send({ status: "awaiting-user", name: opts.name,
-      instruction: "Sign in and leave this window open. Reply done once. Then enable remote debugging and approve Chrome's connection request." });
+    if (process.connected) process.send({ status: "awaiting-user", name: opts.name, attempt,
+      instruction: "Sign in, open the intended protected page and make your account identity visible if possible. Leave this window open and reply done once. Then enable remote debugging and approve Chrome's connection request. A separate local dialog will ask you to compare private original/restored account images; unclear identity must remain unverified." });
     return {
       // Teardown is not cancellation. Tests/operators must explicitly cancel if
       // they want Chrome closed; unresolved ownership remains visible.
       async close() { if (!closed) { controller.abort(); await activeOperation; server.close(); } },
     };
   } catch (error) {
+    const failure = primary ?? measure(error);
+    const failed = { status: profile ? "recovery-required" : "capture-failed", phase: failure.phase,
+      failure, humanLoginStarted: Boolean(profile), statePublished: false, captureConsumed: false, cleanupComplete: false };
+    // Commit the primary cause before any slow or failing teardown. Even if
+    // persistence fails, the worker can still deliver a sanitized IPC result.
+    const persist = fields => {
+      result = { ...result, ...fields };
+      try { writeLoginAttempt(opts.configDir, attempt, fields); } catch { /* preserve primary */ }
+      try { writeProtectedResult(opts.configDir, opts.name, result); } catch { /* preserve primary */ }
+    };
+    persist(failed);
     if (!profile) {
-      await relay?.close();
-      lease?.release();
-      if (result.status === "opening") update({ status: "capture-failed", phase: "reference-navigation",
-        failure: { phase: "reference-navigation", code: "operation_failed" } });
-      writeLoginAttempt(opts.configDir, attempt, { ownership: "released" });
-      update({ cleanupComplete: true });
+      if (reference) await cleanup("close_reference", () => reference.close());
+      if (relay) await cleanup("close_relay", () => relay.close());
+      if (lease) await cleanup("release_lease", () => lease.release());
+      const complete = !cleanupFailure && failure.phase !== "cleanup";
+      persist({ ...failed, cleanupComplete: complete, ...(complete ? { ownership: "released" } : {}),
+        ...(cleanupFailure ? { cleanupFailure } : {}) });
+    }
+    // The native/CLI boundary must never stringify the browser exception.
+    const safe = startupDiagnostic(result, attempt);
+    if (opts.startupAttempt || !(error instanceof Error)) {
+      throw Object.assign(new Error("login preparation failed"), { diagnostic: safe });
     }
     throw error;
   }

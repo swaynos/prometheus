@@ -52,6 +52,8 @@ When a proxy is configured or user-requested, never bypass it to direct routing.
 - Bundled full Chromium for ordinary and authenticated headless tasks.
 - Installed Google Chrome for protected human login, capture, and authorized headless fallback.
 - Native OpenCode session and permission APIs for scoped fallback.
+- On macOS, Preview and a human-operated system dialog for private source/restored
+  account comparison. Ordinary tool permission cannot replace identity review.
 - Linux human login requires a graphical session. Legacy `virtual-display` is not a managed task fallback.
 
 ### Procedure
@@ -103,6 +105,53 @@ Run that command rather than `npx playwright install` from an unrelated director
 This check does not inspect installed Chrome, Edge, non-Chromium profiles, or existing CDP browsers.
 It does not automatically download or repair files.
 Proxy session `doctor` does not verify browser installation.
+
+## Protected login preparation failures
+
+An unsuccessful managed `browser_login(start)` returns a tool error. The CLI
+exits nonzero. The explanation includes a safe diagnostic; for example:
+
+```json
+{
+  "attempt": "00000000-0000-4000-8000-000000000001",
+  "status": "capture-failed",
+  "phase": "reference-navigation",
+  "failure": {
+    "phase": "reference-navigation", "operation": "page_goto",
+    "code": "network_error", "reason": "connection_reset",
+    "browserCode": "ERR_CONNECTION_RESET", "elapsedMs": 143, "timeoutMs": 27100
+  },
+  "humanLoginStarted": false, "captureConsumed": false, "statePublished": false,
+  "cleanupComplete": true, "nextAction": "inspect_connectivity"
+}
+```
+
+Use the attempt ID to correlate the native error, same-conversation `status`
+and private recovery metadata. Older receipts may have only a phase and code.
+Do not infer a cause from `reference-navigation` alone:
+
+| Operation or reason | What to check |
+| --- | --- |
+| `page_goto` | DNS, connectivity, TLS or certificate trust on the selected route. |
+| `verify_route`, `join_proxy` | Configured proxy session and ownership. Never switch to direct access. |
+| `inspect_denial` | `http_error` or `challenge` stops login. An inspection exception by itself is not a denial. |
+| `launch_reference`, `launch_chrome`, `browser_closed` | Browser installation and lifetime. |
+| `operation_timeout`, `deadline_exceeded` | The individual operation or remaining preparation time expired. |
+| `worker_timeout`, `worker_exited`, `invalid_response` | The controller could not confirm startup. Reconcile ownership before further action. |
+| `unknown` | Report the operation and attempt ID; leave the cause unresolved. |
+
+`httpStatus` is present only for an observed response. A challenge can have
+status 200. Operation timings are in milliseconds. The 30-second parent
+watchdog reserves two seconds for cleanup and reporting; the worker uses the
+remaining budget, capped at 2.5 seconds for reference capture. Human sign-in
+has no such deadline.
+
+`cleanupFailure` describes a secondary failure without replacing the first.
+Missing flags mean unknown, not false. If cleanup is incomplete, inspect the
+original process and private ownership record. Lost IPC can leave no readable
+receipt; never use a different attempt as evidence. Do not repeat login,
+capture or publication automatically. Share only the sanitized diagnostic,
+never the journal, browser exception, URL, credentials or page contents.
 
 ## Proxy setup and session lifecycle
 

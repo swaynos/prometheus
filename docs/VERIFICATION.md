@@ -74,6 +74,33 @@ Then check the following behavior:
 
 ## Acceptance limits
 
+### Browser authentication hotfix qualification
+
+The `1.1.1` candidate corrects a testing and qualification mistake introduced in
+`d1384ea`: qualification-only ChatGPT and Roblox checks accidentally became
+production constraints, and injected test verifiers masked that failure.
+Universal website eligibility remains the product requirement; this is not a
+reversal of a product decision.
+
+`browser_login_live.test.mjs` includes randomized unfamiliar HTTPS origins,
+production verification, protected deep links, cookie/local/session storage,
+delayed initialization, an isolated installation, and human mismatch/inconclusive
+responses. Only external human/Chrome ceremonies are simulated in those cases.
+`browser_login_verification.test.mjs` checks generic semantic observations,
+privacy and absence of website-specific API calls. Hosted browser qualification
+must run both suites, rather than relying solely on injected account verifiers.
+
+Passing fixtures do not qualify the native human ceremony or any real website.
+Run the [manual native qualification](BROWSER-ROUTING.md#manual-native-consent-qualification)
+against an isolated installation with human participation. Then obtain explicit
+live-login authorization and independently demonstrate access to a protected
+account portal, ChatGPT and Roblox compatibility, and an unrelated website
+before deployment. Do not submit forms or mutate account state as part of
+browser qualification. Commit bodies, the pull request and release notes must
+describe the qualification mistake explicitly.
+
+### General limits
+
 - Native permissions and file hashes do not provide an OS sandbox.
 - Tool references establish execution, not the completeness of the evaluator's reasoning.
 - Excluded paths and external systems require separate evidence.

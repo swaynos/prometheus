@@ -9,8 +9,9 @@ import { fileURLToPath } from "node:url";
 import { fork } from "node:child_process";
 import net from "node:net";
 import { randomUUID } from "node:crypto";
+import { diagnosticFields, startupDiagnostic, describeStartup } from "./opencode-browser-login-diagnostics.mjs";
 import { startProtectedLogin, installedChromeExecutable } from "./opencode-browser-login-profile.mjs";
-import { observeLoginAccount, verifyLoginCandidate } from "./opencode-browser-login-verification.mjs";
+import { observeLoginAccount, verifyLoginCandidate, loginFailure, classifyLoginError } from "./opencode-browser-login-verification.mjs";
 import { saveLoginCandidate, stageVerifiedLoginCandidate } from "./opencode-browser-login-candidate.mjs";
 import { taskRoleConfig, classifyRestoration } from "./opencode-browser-routing.mjs";
 import { writeLoginAttempt, listLoginAttempts, readLoginAttempt, publicLoginAttempt, discardLoginAttempt } from "./opencode-browser-login-recovery.mjs";
@@ -87,7 +88,7 @@ export function validateStartArgs(args) {
   const configDir = requireConfigDir(args);
   if (!args.name || args.name === true) throw new LoginError("--name is required");
   try { assertValidName(args.name); }
-  catch (err) { throw new LoginError(err instanceof Error ? err.message : String(err)); }
+  catch { throw new LoginError("invalid session name; use up to 128 letters, digits, dots, underscores or hyphens"); }
   if (!args.url || args.url === true) throw new LoginError("start requires --url");
   if (!args.origin?.length) throw new LoginError("start requires at least one --origin");
 
@@ -98,9 +99,9 @@ export function validateStartArgs(args) {
   const origins = [];
   for (const raw of args.origin) {
     let url;
-    try { url = new URL(raw); } catch { throw new LoginError(`--origin must be a bare https origin: ${raw}`); }
-    if (url.protocol !== "https:") throw new LoginError(`--origin must be https: ${raw}`);
-    if (raw !== url.origin) throw new LoginError(`--origin must be a bare origin (no path): ${raw}`);
+    try { url = new URL(raw); } catch { throw new LoginError("--origin must be a bare https origin"); }
+    if (url.protocol !== "https:") throw new LoginError("--origin must be https");
+    if (raw !== url.origin) throw new LoginError("--origin must be a bare origin (no path)");
     if (!origins.includes(url.origin)) origins.push(url.origin);
   }
   if (!origins.some((o) => new URL(o).host === loginUrl.host)) {
@@ -119,9 +120,9 @@ export function validateStartArgs(args) {
       throw new LoginError("--session is required when browser.proxy is configured");
     }
     try { assertValidName(args.session); }
-    catch (err) { throw new LoginError(err instanceof Error ? err.message : String(err)); }
+    catch { throw new LoginError("invalid proxy session name"); }
     if (args.session !== browser.proxy.session) {
-      throw new LoginError(`--session '${args.session}' must match configured proxy.session '${browser.proxy.session}'`);
+      throw new LoginError("--session must match configured proxy.session");
     }
     session = args.session;
     if (args.handoff !== undefined) {
@@ -272,20 +273,15 @@ export function readProtectedResult(configDir, name) {
   return {
     version: 1, name, status: result.status, attempt: result.attempt,
     ...(["restoration_pending", "not_captured", "saved_unverified", "verified", "candidate_unverified"].includes(result.authentication) ? { authentication: result.authentication } : {}),
-    ...(typeof result.phase === "string" ? { phase: result.phase } : {}),
     ...(result.verification && ["verified", "logged-out", "account-mismatch", "inconclusive", "access-denied"].includes(result.verification.state)
-      ? { verification: { state: result.verification.state, distribution: result.verification.distribution, sameAccount: result.verification.sameAccount === true } } : {}),
+      ? { verification: { state: result.verification.state, distribution: result.verification.distribution,
+        sameAccount: result.verification.sameAccount === true,
+        ...(result.verification.method === "local-human-account-comparison" ? { method: result.verification.method } : {}) } } : {}),
     ...(typeof result.statePublished === "boolean" ? { statePublished: result.statePublished } : {}),
     ...(typeof result.cleanupComplete === "boolean" ? { cleanupComplete: result.cleanupComplete } : {}),
     ...(typeof result.captureConsumed === "boolean" ? { captureConsumed: result.captureConsumed } : {}),
     ...(typeof result.profileRetained === "boolean" ? { profileRetained: result.profileRetained } : {}),
-    ...(result.failure && ["reference-launch", "reference-context", "reference-navigation", "reference-snapshot",
-      "capture", "capture-launch", "capture-context", "capture-navigation", "capture-readiness", "state-extraction",
-      "publication", "proxy-binding", "receipt", "cleanup", "attachment", "verification"].includes(result.failure.phase) &&
-      ["interrupted", "timeout", "http_denied", "launch_failed", "operation_failed"].includes(result.failure.code)
-      ? { failure: { phase: result.failure.phase, code: result.failure.code,
-        ...(Number.isInteger(result.failure.httpStatus) && result.failure.httpStatus >= 400 && result.failure.httpStatus <= 599
-          ? { httpStatus: result.failure.httpStatus } : {}) } } : {}),
+    ...diagnosticFields(result),
   };
 }
 
@@ -326,7 +322,24 @@ export async function waitForLoginResult(configDir, name, signal) {
   });
 }
 
+// Never use a stale receipt by site name. A worker can exit after persisting a
+// diagnostic but before sending it. Neither transport loss nor a deadline is
+// evidence that a human browser was (or was not) opened.
+function recordedStartup(opts) {
+  if (!opts.startupAttempt) return null;
+  for (const read of [() => readProtectedResult(opts.configDir, opts.name),
+    () => readLoginAttempt(opts.configDir, opts.startupAttempt)]) {
+    try {
+      const saved = read();
+      const diagnostic = saved?.name === opts.name && startupDiagnostic(saved, opts.startupAttempt);
+      if (diagnostic) return diagnostic;
+    } catch { /* unreadable or absent: never print private receipt errors */ }
+  }
+  return null;
+}
+
 export async function startLogin(opts, dependencies = {}) {
+  const { signal } = dependencies;
   if (opts.recoveryAttempt) {
     const source = readLoginAttempt(opts.configDir, opts.recoveryAttempt);
     const currentGeneration = statMetadata(opts.configDir, opts.name)?.generation ?? null;
@@ -350,6 +363,9 @@ export async function startLogin(opts, dependencies = {}) {
         );
         workerOpts = { ...opts, handoffId: issued.handoffId };
       } catch (error) {
+        if (opts.browser.routing === "managed" || process.env.PROMETHEUS_BROWSER_MANAGED === "1") {
+          throw new LoginError("login preparation failed at proxy handoff; inspect the configured proxy session and ownership");
+        }
         throw new LoginError(sanitizePoolProxyError(error, opts.browser));
       }
     }
@@ -359,35 +375,75 @@ export async function startLogin(opts, dependencies = {}) {
   if ((await loginCommand(opts.configDir, opts.name, "pending")).status !== "not-running") {
     throw new LoginError("login window already open; ask the user to finish, then complete it");
   }
+  if (signal?.aborted) throw new LoginError("login preparation cancelled before worker startup");
   if (opts.browser.routing === "managed" || process.env.PROMETHEUS_BROWSER_MANAGED === "1") {
     const previous = readProtectedResult(opts.configDir, opts.name);
     if (previous && (["opening", "capturing"].includes(previous.status) || previous.cleanupComplete !== true)) {
       throw new LoginError("previous login ownership is unresolved; inspect the dedicated window and private receipt before starting again");
     }
-    writeProtectedResult(opts.configDir, opts.name, { status: "opening", attempt: randomUUID() });
+    const attempt = randomUUID();
+    writeProtectedResult(opts.configDir, opts.name, { status: "opening", attempt });
+    if (!opts.recoveryAttempt) workerOpts = { ...workerOpts, startupAttempt: attempt };
   }
   if (existing && fs.lstatSync(socketPath, { throwIfNoEntry: false })?.ino === existing.ino) fs.unlinkSync(socketPath);
-  const child = (dependencies.fork || fork)(fileURLToPath(import.meta.url), ["worker"], {
-    detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
-  });
+  const started = performance.now();
+  const budget = dependencies.startupTimeoutMs ?? OPERATION_TIMEOUT_MS;
+  // Leave the worker time to close Chromium and persist its terminal receipt.
+  if (workerOpts.startupAttempt) workerOpts.prepareUntil = Date.now() + budget - Math.min(2000, Math.ceil(budget / 4));
+  const startupError = (reason, payload) => {
+    if (!workerOpts.startupAttempt) return new LoginError("login window could not open");
+    const diagnostic = startupDiagnostic(payload, workerOpts.startupAttempt) || recordedStartup(workerOpts) ||
+      startupDiagnostic({ attempt: workerOpts.startupAttempt, status: "recovery-required", cleanupComplete: false,
+        failure: { phase: "preparation", operation: reason === "worker_unavailable" ? "worker_start" : "worker_response",
+          code: reason === "worker_timeout" ? "timeout" : "operation_failed", reason,
+          elapsedMs: Math.round(performance.now() - started), timeoutMs: budget } }, workerOpts.startupAttempt);
+    return Object.assign(new LoginError(describeStartup(diagnostic)), { diagnostic });
+  };
+  let child;
+  try {
+    child = (dependencies.fork || fork)(fileURLToPath(import.meta.url), ["worker"], {
+      detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+  } catch { throw startupError("worker_unavailable"); }
   return new Promise((resolve, reject) => {
     let settled = false;
-    const timer = setTimeout(() => { child.kill("SIGTERM"); finish(new LoginError("login window failed to open within 30 seconds")); }, OPERATION_TIMEOUT_MS);
+    const cancel = () => {
+      // The worker may already own Chrome. Only interrupt preparation here;
+      // a raced success is handled by native-interrupt on the control socket.
+      try { child.send({ cancelPreparation: workerOpts.startupAttempt }, () => {}); }
+      catch { /* let the bounded exit/receipt path resolve ownership */ }
+    };
+    const timer = setTimeout(() => {
+      try { child.kill("SIGTERM"); } catch { /* ownership unresolved */ }
+      finish(startupError("worker_timeout"));
+    }, Math.max(1, budget - (performance.now() - started)));
     const finish = (error, result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
       child.removeAllListeners("message"); child.removeAllListeners("exit");
       if (child.connected) child.disconnect();
       child.unref();
       error ? reject(error) : resolve(result);
     };
-    child.once("error", () => finish(new LoginError("login worker could not start")));
-    child.once("exit", () => finish(new LoginError("login worker exited before opening a window")));
-    child.once("message", result => finish(result.error ? new LoginError(sanitizePoolProxyError(result.error, opts.browser)) : null, result));
+    child.once("error", () => finish(startupError("worker_unavailable")));
+    child.once("exit", () => finish(startupError("worker_exited")));
+    child.once("message", result => {
+      if (workerOpts.startupAttempt && (result?.status !== "awaiting-user" || result.name !== opts.name || result.error ||
+          (opts.nativeSessionID && result.attempt !== workerOpts.startupAttempt))) {
+        return finish(startupError("invalid_response", result?.diagnostic));
+      }
+      finish(result.error ? new LoginError(sanitizePoolProxyError(result.error, opts.browser)) : null, result);
+    });
     // Only source configuration crosses IPC; the worker resolves proxies.txt
     // privately while joining the pinned session, not in serialized options.
-    child.send(workerOpts);
+    try { child.send(workerOpts, error => { if (error && !settled) finish(startupError("worker_unavailable")); }); }
+    catch { finish(startupError("worker_unavailable")); }
+    if (!settled && workerOpts.startupAttempt) {
+      signal?.addEventListener("abort", cancel, { once: true });
+      if (signal?.aborted) cancel();
+    }
   });
 }
 
@@ -668,12 +724,14 @@ export async function serveClosedProfileLogin(opts, dependencies = {}) {
                 if (restoration.state !== "authenticated") return { authenticated: false };
                 const identityKey = randomUUID();
                 const account = await (dependencies.observeLoginAccount || observeLoginAccount)(page, { identityKey });
-                if (account.state !== "verified") return { authenticated: false };
+                if (["access-denied", "logged-out"].includes(account.state)) return { authenticated: false };
+                const sourceImage = account.state === "verified" ? undefined
+                  : (await page.screenshot({ type: "png", timeout: remaining() })).toString("base64");
                 phase = "state-extraction";
                 const state = await readApprovedState(captureContext, opts.origins);
                 const sessionStorage = opts.captureSessionStorage ? await captureSessionStorage(page, opts.origins) : undefined;
                 return { authenticated: true, captured: { origins: opts.origins, checkUrl: health.checkUrl,
-                  identityKey, accountDigest: account.accountDigest, storageState: state, health, ...(sessionStorage ? { sessionStorage } : {}) } };
+                  identityKey, accountDigest: account.accountDigest, sourceImage, storageState: state, health, ...(sessionStorage ? { sessionStorage } : {}) } };
               },
             });
             const result = await capturePromise;
@@ -683,15 +741,25 @@ export async function serveClosedProfileLogin(opts, dependencies = {}) {
               verifyProxy();
               if (captureController.signal.aborted) throw new LoginError("login capture was interrupted before publication");
               phase = "verification";
+              clearTimeout(timer);
+              timer = setTimeout(() => captureController.abort(), 360000);
               const candidate = saveLoginCandidate(opts.configDir, attempt, captured);
               writeLoginAttempt(opts.configDir, attempt, { candidateHash: candidate.hash, candidateGeneration: candidate.candidate.generation });
               const verification = await (dependencies.verifyLoginCandidate || verifyLoginCandidate)({
                 candidate: candidate.candidate, browserConfig: opts.browser, chromium,
                 proxyServer: proxyRelay?.url, signal: captureController.signal,
                 observeAccount: dependencies.observeLoginAccount || observeLoginAccount,
+                identityDirectory: path.join(opts.configDir, "prometheus-login-recovery", attempt),
+                ...(dependencies.reviewLoginIdentity ? { reviewIdentity: dependencies.reviewLoginIdentity } : {}),
               });
               writeLoginAttempt(opts.configDir, attempt, { verification: { ...verification, candidateHash: candidate.hash } });
-              if (verification.state !== "verified" || !verification.sameAccount) throw new LoginError("retained capture restoration was not verified");
+              if (verification.state !== "verified" || !verification.sameAccount) {
+                throw loginFailure(verification.reason === "off-approved-origin" ? "origin_scope_violation"
+                  : verification.state === "account-mismatch" ? "account_mismatch"
+                  : verification.state === "access-denied" ? "http_denied"
+                  : verification.state === "logged-out" ? "authentication_not_restored"
+                  : "account_verification_inconclusive", "verification");
+              }
               phase = "publication";
               const staged = stageVerifiedLoginCandidate(opts.configDir, attempt, candidate.hash, verification);
               try {
@@ -725,16 +793,17 @@ export async function serveClosedProfileLogin(opts, dependencies = {}) {
           result.profileRetained = profileRetained;
           writeProtectedResult(opts.configDir, opts.name, result);
           socket.end(JSON.stringify(result));
-        } catch {
+        } catch (error) {
           clearTimeout(timer);
+          const failure = classifyLoginError(error, phase, stopped);
           const failureCode = stopped ? "interrupted" : captureController?.signal.aborted ? "timeout"
-            : observedStatus >= 400 ? "http_denied" : ["reference-launch", "capture-launch"].includes(phase) ? "launch_failed" : "operation_failed";
+            : observedStatus >= 400 ? "http_denied" : failure.code;
           captureController?.abort();
           const result = {
             status: "capture-failed", name: opts.name, attempt,
             authentication: published ? "saved_unverified" : "not_captured", statePublished: published,
             cleanupComplete: false, captureConsumed, profileRetained,
-            failure: { phase, code: failureCode,
+            failure: { phase: failure.phase, code: failureCode,
               ...(observedStatus >= 400 ? { httpStatus: observedStatus } : {}) },
           };
           try { writeProtectedResult(opts.configDir, opts.name, result); }
@@ -991,10 +1060,17 @@ export async function main(argv, dependencies = {}) {
     case "worker":
       if (!process.send) throw new LoginError("login worker requires its private parent channel");
       process.once("message", opts => {
-        void (dependencies.serveLogin || serveLogin)(opts).catch(() => {
-          if (process.connected) process.send({ error: "login preparation failed; inspect the private attempt receipt before retrying" },
+        // Register before dynamic imports so an immediate cancellation is not lost.
+        const controller = new AbortController();
+        const cancel = message => {
+          if (opts.startupAttempt && message?.cancelPreparation === opts.startupAttempt) controller.abort();
+        };
+        process.on("message", cancel);
+        void (dependencies.serveLogin || serveLogin)(opts, { preparationSignal: controller.signal }).catch(error => {
+          const diagnostic = startupDiagnostic(error?.diagnostic, opts.startupAttempt) || recordedStartup(opts);
+          if (process.connected) process.send({ error: "login preparation failed", ...(diagnostic ? { diagnostic } : {}) },
             () => { if (process.connected) process.disconnect(); });
-        });
+        }).finally(() => process.off("message", cancel));
       });
       return null;
     case "capture":
