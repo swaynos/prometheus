@@ -205,7 +205,8 @@ for (const scenario of ["success", "crash", "recover", "installed-recover"]) tes
     [new URL("./browser_legacy_recovery_cli_fixture.mjs", import.meta.url).pathname, action === "recover-no-authorization" ? "recover" : action, "--config-dir", root, "--name", "site",
       ...(action === "start" ? ["--url", `${protectedOrigin}/`, "--origin", protectedOrigin] : []),
       ...(action.startsWith("recover") ? ["--attempt", recoveryAttempt, ...(action === "recover" ? ["--authorize-capture"] : [])] : [])],
-    { env: { ...process.env, NODE_OPTIONS: `--import=${new URL("./browser_protected_detached_preload.mjs", import.meta.url).href}`,
+    { env: { ...process.env, DISPLAY: process.env.DISPLAY || ":fixture-must-not-open",
+       NODE_OPTIONS: `--import=${new URL("./browser_protected_detached_preload.mjs", import.meta.url).href}`,
        PROMETHEUS_TEST_HUMAN_PROCESS: marker, PROMETHEUS_TEST_CAPTURE_CRASH: crash ? "1" : "0",
        PROMETHEUS_TEST_BROWSER_SERVER: script,
        PROMETHEUS_TEST_REFERENCE_DENIED: referenceDenied ? "1" : "0" }, timeout: 20000 })).stdout);
